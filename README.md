@@ -49,6 +49,20 @@ npm run release:zip    # build, package and create dist/lattice-<version>.zip
 
 Version bumps happen only when cutting a release: patch for fixes, minor for features. The root package, shared packages and both extensions share one version, so VSIX and archive names follow automatically. Use `npm run bump -- <version>` to update manifests and documentation.
 
+## Releasing
+
+Releases are built and published by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a version tag is pushed. Update both extension changelogs, bump the version, commit and push the matching tag:
+
+```bash
+npm run bump -- 0.20.1
+# add the 0.20.1 section to extensions/git/CHANGELOG.md and extensions/db/CHANGELOG.md
+git commit -am "chore(release): 0.20.1"
+git tag -a v0.20.1 -m "Lattice 0.20.1"
+git push origin main v0.20.1
+```
+
+The workflow checks that the tag matches every manifest, runs unit and integration tests, builds the archive and VSIX files with `SHA256SUMS`, renders release notes from the extension changelogs, and publishes the GitHub release as immutable. Use `npm run release:notes -- <version>` locally to preview the generated notes.
+
 ## Testing
 
 `npm run verify` runs typecheck and unit tests. Integration tests start ephemeral PostgreSQL and Redis containers and are skipped unless enabled:
