@@ -1,0 +1,115 @@
+import type { RpcEvent, RpcResponse, ToHost } from '@lattice/protocol';
+
+interface VsCodeApi {
+  postMessage(message: unknown): void;
+  getState(): unknown;
+  setState(state: unknown): void;
+}
+
+declare global {
+  interface Window {
+    acquireVsCodeApi?: () => VsCodeApi;
+  }
+}
+
+let api: VsCodeApi | null | undefined;
+
+function getApi(): VsCodeApi | null {
+  if (api !== undefined) return api;
+  api = typeof window.acquireVsCodeApi === 'function' ? window.acquireVsCodeApi() : null;
+  return api;
+}
+
+interface Pending {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export class Bridge {
+  private nextId = 1;
+  private pending = new Map<number, Pending>();
+  private listeners = new Set<(event: RpcEvent) => void>();
+  private readySent = false;
+
+  constructor() {
+    window.addEventListener('message', (event: MessageEvent<unknown>) => {
+      const message = event.data as { kind?: string } | null;
+      if (!message || typeof message !== 'object') return;
+      if (message.kind === 'response') this.handleResponse(message as RpcResponse);
+      else if (message.kind === 'event') this.emit(message as RpcEvent);
+    });
+  }
+
+  private handleResponse(message: RpcResponse): void {
+    const pending = this.pending.get(message.id);
+    if (!pending) return;
+    this.pending.delete(message.id);
+    clearTimeout(pending.timer);
+    if ('error' in message) {
+      const error = new Error(message.error.message) as Error & { detail?: string; code?: string };
+      error.detail = message.error.detail;
+      error.code = message.error.code;
+      pending.reject(error);
+    } else {
+      pending.resolve(message.result);
+    }
+  }
+
+  private emit(event: RpcEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  onEvent(listener: (event: RpcEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  request<T>(method: string, params?: unknown, timeoutMs = 120_000): Promise<T> {
+    const vscode = getApi();
+    if (!vscode) {
+      return Promise.reject(
+        new Error('Lattice is not running inside a VS Code-compatible editor (no webview host detected).'),
+      );
+    }
+    const id = this.nextId++;
+    const message: ToHost = { kind: 'request', id, method, params };
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Request timed out: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+      });
+      vscode.postMessage(message);
+    });
+  }
+
+  ready(): void {
+    if (this.readySent) return;
+    this.readySent = true;
+    getApi()?.postMessage({ kind: 'ready' } satisfies ToHost);
+  }
+
+  getState<T>(): T | undefined {
+    return getApi()?.getState() as T | undefined;
+  }
+
+  setState(state: unknown): void {
+    getApi()?.setState(state);
+  }
+}
+
+export const bridge = new Bridge();
+
+/**
+ * Message for a rejected request, preferring the `detail` the host attached so
+ * a toast shows the database or Git error rather than "Request failed".
+ */
+export function errorDetail(error: unknown): string | undefined {
+  if (error instanceof Error) return (error as Error & { detail?: string }).detail ?? error.message;
+  return String(error);
+}

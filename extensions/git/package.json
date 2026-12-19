@@ -1,0 +1,274 @@
+{
+  "name": "lattice-git",
+  "displayName": "Lattice Git",
+  "description": "A focused Git tool window for VS Code and Cursor: commit graph, hunk staging, side-by-side diffs, branches, blame and history.",
+  "icon": "media/icon.png",
+  "version": "0.20.0",
+  "publisher": "lattice",
+  "license": "MIT",
+  "homepage": "https://github.com/mustafaulker/lattice/blob/main/extensions/git/README.md",
+  "bugs": {
+    "url": "https://github.com/mustafaulker/lattice/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mustafaulker/lattice.git",
+    "directory": "extensions/git"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Source Control",
+    "Other"
+  ],
+  "keywords": [
+    "git",
+    "log",
+    "graph",
+    "diff",
+    "staging"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:lattice.git.open",
+    "onCommand:lattice.git.blameFile",
+    "onCommand:lattice.git.fileHistory"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Lattice Git executes repository git commands and hooks, which require a trusted workspace."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "lattice.git.open",
+        "title": "Open Git Tool Window",
+        "category": "Lattice Git",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "lattice.git.refresh",
+        "title": "Refresh",
+        "category": "Lattice Git",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "lattice.git.blameFile",
+        "title": "Blame File",
+        "category": "Lattice Git"
+      },
+      {
+        "command": "lattice.git.fileHistory",
+        "title": "File History",
+        "category": "Lattice Git"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "lattice.git.blameFile",
+          "when": "resourceScheme == file && isInDiffEditor != true",
+          "group": "navigation@90"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "lattice.git.blameFile",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "lattice.git.fileHistory",
+          "when": "resourceScheme == file"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "lattice.git.open",
+        "key": "ctrl+alt+g",
+        "mac": "cmd+alt+g"
+      }
+    ],
+    "configuration": {
+      "title": "Lattice Git",
+      "properties": {
+        "lattice.git.logLimit": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 100,
+          "maximum": 20000,
+          "description": "Maximum number of commits loaded into the log."
+        },
+        "lattice.git.confirmDestructive": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask for confirmation before destructive operations such as discard, reset --hard, delete branch or force push."
+        },
+        "lattice.git.autoRefresh": {
+          "type": "boolean",
+          "default": true,
+          "description": "Refresh the tool window when files or refs change."
+        },
+        "lattice.git.autoFetch": {
+          "type": "string",
+          "enum": [
+            "off",
+            "default",
+            "all"
+          ],
+          "enumDescriptions": [
+            "Turn automatic fetching off.",
+            "Fetch the current branch's remote, falling back to origin or the first remote.",
+            "Fetch every configured remote."
+          ],
+          "default": "default",
+          "description": "Fetch remote changes in the background while the window is focused and idle. The Fetch menu in the tool window changes this without opening Settings."
+        },
+        "lattice.git.autoFetchInterval": {
+          "type": "number",
+          "default": 180,
+          "minimum": 15,
+          "maximum": 86400,
+          "description": "Seconds between automatic fetches while the window is focused. The Fetch menu offers common presets; set this property for a custom interval."
+        },
+        "lattice.git.autoFetchPrune": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --prune to automatic fetches so remote-tracking branches deleted on the remote are removed locally."
+        },
+        "lattice.git.autoFetchTags": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "all",
+            "none"
+          ],
+          "enumDescriptions": [
+            "Follow tags reachable from fetched commits (Git's default).",
+            "Fetch every tag with --tags.",
+            "Skip tags with --no-tags."
+          ],
+          "default": "auto",
+          "description": "How automatic fetches handle tags."
+        },
+        "lattice.git.pullMode": {
+          "type": "string",
+          "enum": [
+            "merge",
+            "rebase",
+            "ff-only"
+          ],
+          "default": "merge",
+          "description": "Default strategy used by the Pull action."
+        },
+        "lattice.git.runHooks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run Git hooks (pre-commit, commit-msg, ...) when committing from Lattice Git. Uncheck Run hooks in the commit panel to skip them once."
+        },
+        "lattice.git.ui.density": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "comfortable",
+            "roomy"
+          ],
+          "enumDescriptions": [
+            "Tight rows for small screens.",
+            "Balanced rows that match the editor.",
+            "Airy rows for large displays."
+          ],
+          "default": "comfortable",
+          "description": "Row height and spacing across the tool window."
+        },
+        "lattice.git.ui.typeScale": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.85,
+          "maximum": 1.4,
+          "description": "Multiplies every text size. 1 keeps the editor's base size."
+        },
+        "lattice.git.ui.radius": {
+          "type": "number",
+          "default": 6,
+          "minimum": 0,
+          "maximum": 12,
+          "description": "Corner radius for buttons, inputs, menus and cards, in pixels."
+        },
+        "lattice.git.ui.motion": {
+          "type": "boolean",
+          "default": true,
+          "description": "Animate hover and selection transitions."
+        },
+        "lattice.git.statusBar": {
+          "type": "string",
+          "enum": [
+            "launcher",
+            "branch",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Show a compact Lattice button; the editor already shows the branch.",
+            "Show branch, ahead and behind counts in the status bar.",
+            "Hide the status bar item."
+          ],
+          "default": "launcher",
+          "description": "What the Lattice Git status bar item shows."
+        },
+        "lattice.git.ui.fontFamily": {
+          "type": "string",
+          "default": "",
+          "description": "UI font family. Leave empty to inherit the editor's UI font from the theme."
+        },
+        "lattice.git.ui.accent": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Custom accent colour as `#rgb` or `#rrggbb`. Empty inherits the editor theme's focus colour."
+        },
+        "lattice.git.ui.zebra": {
+          "type": "boolean",
+          "default": false,
+          "description": "Stripe alternating rows in file lists."
+        },
+        "lattice.git.ui.monoValues": {
+          "type": "boolean",
+          "default": true,
+          "description": "Render hashes and paths in the editor font."
+        },
+        "lattice.git.ui.relativeDates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show relative dates such as \"2h ago\" instead of absolute timestamps."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node ../../tools/build-host.mjs src/extension.ts dist/extension.js && vite build",
+    "package": "node ../../tools/package-extension.mjs ."
+  },
+  "dependencies": {
+    "@lattice/protocol": "*",
+    "@lattice/ui": "*",
+    "@tanstack/react-virtual": "^3.14.34",
+    "prismjs": "^1.30.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/prismjs": "^1.26.6"
+  },
+  "galleryBanner": {
+    "color": "#0d1117",
+    "theme": "dark"
+  }
+}

@@ -1,0 +1,2050 @@
+import { execFile } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import type {
+  FileDiff,
+  GitActionResult,
+  GitAddRemoteParams,
+  GitApplyPatchResult,
+  GitAutoFetchTags,
+  GitBlameLine,
+  GitBlameResult,
+  GitBranchParams,
+  GitChangeStatus,
+  GitCheckoutParams,
+  GitCommitFile,
+  GitContainingBranch,
+  GitCommitFilesParams,
+  GitCommitParams,
+  GitCompareParams,
+  GitCompareResult,
+  GitConsoleEntry,
+  GitDeleteBranchParams,
+  GitDeleteBranchesParams,
+  GitDiscardManyParams,
+  GitDiscardParams,
+  GitDropParams,
+  GitFileChangesParams,
+  GitFileDiffParams,
+  GitFileHistoryResult,
+  GitFixupParams,
+  GitHunkSelection,
+  GitInteractiveRebaseParams,
+  GitLineSelection,
+  GitLogParams,
+  GitLogResult,
+  GitMergeParams,
+  GitOperation,
+  GitPatchParams,
+  GitPathParam,
+  GitPullParams,
+  GitPushParams,
+  GitRebaseCommit,
+  GitRebaseParams,
+  GitRebasePlan,
+  GitRebasePlanParams,
+  GitRebaseStep,
+  GitRef,
+  GitReflogEntry,
+  GitResolveConflictParams,
+  GitRenameBranchParams,
+  GitRepoState,
+  GitResetParams,
+  GitSquashParams,
+  GitStashEntry,
+  GitStashParams,
+  GitStatusEntry,
+  GitTagParams,
+  GitWorktree,
+  GitWorktreeAddParams,
+  GitWorktreeRemoveParams,
+} from '@lattice/protocol';
+import { buildLinePatch, buildPatch, parseUnifiedDiff, unquotePath } from '@lattice/protocol';
+
+interface GitRunOptions {
+  input?: string;
+  timeout?: number;
+  env?: Record<string, string>;
+  /** Log this command to the Git console even when it is normally quiet. */
+  forceLog?: boolean;
+  /** Hide this command from the Git console even when it normally logs. */
+  quiet?: boolean;
+}
+
+export interface GitFetchOptions {
+  /** Remote name. When omitted, `all` picks every remote or Git's default remote. */
+  remote?: string;
+  /** Fetch every configured remote (`--all`). Defaults to true when no remote is named. */
+  all?: boolean;
+  /** Delete remote-tracking branches gone from the remote (`--prune`). Defaults to true. */
+  prune?: boolean;
+  /** Tag handling: Git's default auto-follow, `--tags` or `--no-tags`. */
+  tags?: GitAutoFetchTags;
+  timeoutMs?: number;
+}
+
+const REF_FORMAT =
+  '%(refname)%00%(objectname)%00%(*objectname)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(subject)%00%(authoremail:trim)';
+
+const LOGGED_COMMANDS = new Set([
+  'add',
+  'restore',
+  'rm',
+  'reset',
+  'apply',
+  'commit',
+  'fetch',
+  'pull',
+  'push',
+  'switch',
+  'checkout',
+  'branch',
+  'merge',
+  'rebase',
+  'cherry-pick',
+  'revert',
+  'tag',
+  'stash',
+  'worktree',
+  'remote',
+]);
+
+/** Commands worth showing in the Git console: mutations and user-visible operations. */
+function shouldLogCommand(args: string[]): boolean {
+  const command = args[0];
+  if (!command) return false;
+  if (command === 'stash' && (args[1] === 'list' || args[1] === undefined)) return false;
+  if (command === 'worktree' && args[1] === 'list') return false;
+  return LOGGED_COMMANDS.has(command);
+}
+
+function quoteArg(value: string): string {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Splits a typed `git …` line into argv without a shell. */
+export function tokenizeGitCommand(input: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let started = false;
+  for (let index = 0; index < input.length; index++) {
+    const char = input[index]!;
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+      } else if (char === '\\' && quote === '"' && index + 1 < input.length) {
+        current += input[++index]!;
+      } else {
+        current += char;
+      }
+      started = true;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      started = true;
+      continue;
+    }
+    if (char === '\\' && index + 1 < input.length) {
+      current += input[++index]!;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (started) {
+        tokens.push(current);
+        current = '';
+        started = false;
+      }
+      continue;
+    }
+    current += char;
+    started = true;
+  }
+  if (started) tokens.push(current);
+  return tokens;
+}
+
+export interface GitCommandResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+}
+
+export class GitError extends Error {
+  constructor(
+    message: string,
+    readonly stderr: string,
+    readonly command: string,
+  ) {
+    super(message);
+    this.name = 'GitError';
+  }
+}
+
+const REBASE_ACTIONS = new Set<string>(['pick', 'reword', 'squash', 'fixup', 'drop']);
+
+const GIT_PREFIX = ['-c', 'core.quotePath=false', '-c', 'color.ui=false'];
+const BASE_ENV = {
+  ...process.env,
+  GIT_TERMINAL_PROMPT: '0',
+};
+
+export class GitService {
+  readonly consoleEntries: GitConsoleEntry[] = [];
+  private consoleSequence = 0;
+  private rebaseHelper: { dir: string; env: Record<string, string> } | null = null;
+
+  constructor(readonly root: string) {}
+
+  async clearConsole(): Promise<void> {
+    this.consoleEntries.length = 0;
+  }
+
+  async getConsoleLog(): Promise<GitConsoleEntry[]> {
+    return [...this.consoleEntries];
+  }
+
+  async runConsole(commandLine: string): Promise<GitConsoleEntry> {
+    const tokens = tokenizeGitCommand(commandLine.trim());
+    if (tokens[0] === 'git') tokens.shift();
+    if (tokens.length === 0) throw new GitError('Enter a git command.', '', 'git');
+    const result = await this.run(tokens, { timeout: 120_000, forceLog: true });
+    const entry = this.consoleEntries.at(-1);
+    if (entry) return entry;
+    return this.recordConsole(tokens, result, 0);
+  }
+
+  static async discover(start: string): Promise<GitService | null> {
+    const result = await execGit(start, ['rev-parse', '--show-toplevel']);
+    if (result.code !== 0) return null;
+    const root = result.stdout.trim();
+    if (!root) return null;
+    return new GitService(root);
+  }
+
+  async run(args: string[], options: GitRunOptions = {}): Promise<GitCommandResult> {
+    const started = Date.now();
+    const result = await execGit(this.root, [...GIT_PREFIX, ...args], options);
+    if (!options.quiet && (options.forceLog || shouldLogCommand(args))) {
+      this.recordConsole(args, result, Date.now() - started);
+    }
+    return result;
+  }
+
+  private recordConsole(args: string[], result: GitCommandResult, durationMs: number): GitConsoleEntry {
+    const output = [result.stdout, result.stderr]
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 20_000);
+    const entry: GitConsoleEntry = {
+      id: ++this.consoleSequence,
+      command: `git ${args.map(quoteArg).join(' ')}`,
+      output,
+      code: result.code,
+      time: Math.floor(Date.now() / 1000),
+      durationMs,
+    };
+    this.consoleEntries.push(entry);
+    if (this.consoleEntries.length > 200) this.consoleEntries.splice(0, this.consoleEntries.length - 200);
+    return entry;
+  }
+
+  /** Local and remote branches whose history contains `sha`, newest refs first. */
+  async branchesContaining(sha: string): Promise<GitContainingBranch[]> {
+    const result = await this.run([
+      'for-each-ref',
+      '--contains',
+      assertRef(sha),
+      '--format=%(refname:short)%00%(refname)%00%(HEAD)',
+      'refs/heads',
+      'refs/remotes',
+    ]);
+    if (result.code !== 0) return [];
+    return result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [name = '', full = '', head = ''] = line.split('\u0000');
+        // `origin/HEAD` is a symbolic pointer, not a place the commit lives.
+        if (name.endsWith('/HEAD')) return null;
+        return {
+          name,
+          kind: (full.startsWith('refs/remotes/') ? 'remote' : 'local') as 'remote' | 'local',
+          ...(head === '*' ? { isCurrent: true } : {}),
+        };
+      })
+      .filter((branch): branch is GitContainingBranch => branch !== null)
+      .sort((a, b) => Number(!!b.isCurrent) - Number(!!a.isCurrent) || a.name.localeCompare(b.name));
+  }
+
+  /** A file as it looked at `sha`; null when the path did not exist there. */
+  async fileAtRevision(sha: string, path: string): Promise<string | null> {
+    const result = await this.run(['show', `${assertRef(sha)}:${path}`]);
+    return result.code === 0 ? result.stdout : null;
+  }
+
+  async getState(): Promise<GitRepoState> {
+    const [status, refsRaw, remotesRaw, userName, userEmail, head, gitDir, template] = await Promise.all([
+      this.run(['status', '--porcelain=v2', '--branch', '--show-stash', '-z']),
+      this.run(['for-each-ref', `--format=${REF_FORMAT}`]),
+      this.run(['remote', '-v'], { quiet: true }),
+      this.run(['config', '--get', 'user.name']),
+      this.run(['config', '--get', 'user.email']),
+      this.run(['rev-parse', '--verify', 'HEAD']),
+      this.run(['rev-parse', '--absolute-git-dir']),
+      this.readCommitTemplate(),
+    ]);
+
+    const parsed = parseStatusV2(status.stdout);
+    const refs = parseRefs(refsRaw.stdout);
+    const remotes = parseRemotes(remotesRaw.stdout);
+    const headSha = head.code === 0 ? head.stdout.trim() : null;
+    const operation = await detectOperation(gitDir.stdout.trim());
+    const entries = parsed.entries;
+
+    return {
+      isRepo: true,
+      root: this.root,
+      name: path.basename(this.root),
+      head: headSha,
+      branch: parsed.branch,
+      detached: parsed.detached,
+      upstream: parsed.upstream,
+      ahead: parsed.ahead,
+      behind: parsed.behind,
+      entries,
+      refs,
+      stashCount: parsed.stash,
+      operation,
+      conflicted: entries.some((e) => e.conflicted),
+      remotes,
+      user:
+        userName.code === 0 || userEmail.code === 0
+          ? { name: userName.stdout.trim(), email: userEmail.stdout.trim() }
+          : null,
+      hasCommits: headSha !== null,
+      commitTemplate: template,
+    };
+  }
+
+  private async readCommitTemplate(): Promise<string | null> {
+    const configured = await this.run(['config', '--get', 'commit.template']);
+    const configuredPath = configured.stdout.trim();
+    if (configured.code !== 0 || !configuredPath) return null;
+    const target = path.isAbsolute(configuredPath) ? configuredPath : path.resolve(this.root, configuredPath);
+    try {
+      return await fs.readFile(target, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+
+  async resolveRevision(ref: string): Promise<string | null> {
+    const value = assertRef(ref.trim());
+    const result = await this.run(['rev-parse', '--verify', '--quiet', `${value}^{commit}`]);
+    if (result.code !== 0) return null;
+    const sha = result.stdout.trim();
+    return /^[0-9a-f]{4,40}$/i.test(sha) ? sha : null;
+  }
+
+  async getLog(params: GitLogParams): Promise<GitLogResult> {
+    const limit = Math.max(1, Math.min(params.limit, 20_000));
+    const args = [
+      'log',
+      params.sort === 'date' ? '--date-order' : '--topo-order',
+      '--parents',
+      '-n',
+      String(limit + 1),
+    ];
+    if (params.firstParent) args.push('--first-parent');
+    if (params.noMerges) args.push('--no-merges');
+    if (params.author) args.push(`--author=${params.author}`);
+    if (params.since) args.push(`--since=${params.since}`);
+    if (params.until) args.push(`--until=${params.until}`);
+    if (params.all) {
+      // --exclude only applies to refs listed after it.
+      args.push('--exclude=refs/stash', '--exclude=refs/notes/*', '--all');
+    } else if (params.unpushed) {
+      // Local commits the upstream does not have. A branch without an upstream
+      // treats its whole history as unpushed, which matches what a push would do.
+      const upstream = await this.run(['rev-parse', '--verify', '--quiet', '@{upstream}']);
+      args.push(upstream.code === 0 ? '@{upstream}..HEAD' : assertRef(params.branch ?? 'HEAD'));
+    } else {
+      args.push(assertRef(params.branch ?? 'HEAD'));
+    }
+    args.push('--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%ct%x00%s%x00%b%x00%G?%x1e');
+    if (params.path) args.push('--', params.path);
+
+    const [log, refsRaw, head] = await Promise.all([
+      this.run(args),
+      this.run(['for-each-ref', `--format=${REF_FORMAT}`]),
+      this.run(['rev-parse', '--verify', 'HEAD']),
+    ]);
+    if (log.code !== 0)
+      throw new GitError('Could not read the Git log.', log.stderr, `git ${args.join(' ')}`);
+
+    const refs = parseRefs(refsRaw.stdout);
+    const headSha = head.code === 0 ? head.stdout.trim() : null;
+    const all = parseLog(log.stdout, refs, headSha);
+    const commits = all.slice(0, limit);
+    return { commits, refs, hasMore: all.length > limit };
+  }
+
+  /**
+   * Recent reflog entries, newest first. `--date=unix` turns the selector into
+   * `HEAD@{<epoch>}`, which gives the entry time instead of the commit time.
+   */
+  async getReflog(limit = 200): Promise<GitReflogEntry[]> {
+    const count = Math.max(1, Math.min(limit, 2000));
+    const result = await this.run([
+      'reflog',
+      'show',
+      '--date=unix',
+      '-n',
+      String(count),
+      '--format=%H%x00%gd%x00%gs',
+    ]);
+    if (result.code !== 0) return [];
+    return result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line, index) => {
+        const [sha = '', selector = '', subject = ''] = line.split('\0');
+        const stamped = Number(selector.replace(/^.*@\{(-?\d+)\}$/, '$1'));
+        const action = subject.includes(':') ? subject.slice(0, subject.indexOf(':')).trim() : 'update';
+        return {
+          sha,
+          selector: `HEAD@{${index}}`,
+          action,
+          subject,
+          time: Number.isFinite(stamped) ? stamped * 1000 : 0,
+        } satisfies GitReflogEntry;
+      })
+      .filter((entry) => entry.sha.length > 0);
+  }
+
+  /**
+   * Commit and the revision to diff it against: the named parent, or the first
+   * parent for merge commits; null for a root commit.
+   */
+  private async commitDiffBase(
+    sha: string,
+    parent?: string,
+  ): Promise<{ revision: string; base: string | null }> {
+    const revision = assertSha(sha);
+    if (parent) return { revision, base: assertSha(parent) };
+    const parents = await this.run(['rev-list', '--parents', '-n', '1', revision]);
+    const hasParent = parents.stdout.trim().split(/\s+/).length > 1;
+    return { revision, base: hasParent ? `${revision}^` : null };
+  }
+
+  async getCommitFiles(params: GitCommitFilesParams): Promise<GitCommitFile[]> {
+    // diff-tree stays silent for merge commits; diff against the first parent
+    // matches what getCommitDiff shows for the same commit.
+    const { revision, base } = await this.commitDiffBase(params.sha, params.parent);
+    const [nameStatus, numstat] = base
+      ? await Promise.all([
+          this.run(['diff', '--name-status', '-z', '-M', base, revision]),
+          this.run(['diff', '--numstat', '-z', '-M', base, revision]),
+        ])
+      : await Promise.all([
+          this.run(['diff-tree', '--no-commit-id', '--root', '-r', '-M', '--name-status', '-z', revision]),
+          this.run(['diff-tree', '--no-commit-id', '--root', '-r', '-M', '--numstat', '-z', revision]),
+        ]);
+    const stats = parseNumstat(numstat.stdout);
+    const files = parseNameStatusZ(nameStatus.stdout);
+    return files.map((file) => {
+      const stat = stats.get(file.path) ?? (file.origPath ? stats.get(file.origPath) : undefined);
+      return {
+        ...file,
+        additions: stat?.additions ?? null,
+        deletions: stat?.deletions ?? null,
+        binary: stat?.binary ?? false,
+      };
+    });
+  }
+
+  async getCommitDiff(sha: string, parent?: string): Promise<FileDiff[]> {
+    const { revision, base } = await this.commitDiffBase(sha, parent);
+    const args = base
+      ? ['diff', '--no-color', '--no-ext-diff', '--unified=3', base, revision]
+      : ['show', '--format=', '--no-color', '--no-ext-diff', '--unified=3', revision];
+    const result = await this.run(args);
+    if (result.code !== 0)
+      throw new GitError('Could not read the commit diff.', result.stderr, `git ${args.join(' ')}`);
+    return parseUnifiedDiff(result.stdout);
+  }
+
+  async getFileDiff(params: GitFileDiffParams): Promise<FileDiff | null> {
+    const paths = diffPathArgs(params.path, params.origPath);
+    let args: string[];
+
+    if (params.scope === 'worktree') {
+      const tracked = await this.run(['ls-files', '--error-unmatch', '--', params.path]);
+      if (tracked.code !== 0) {
+        const ignored = await this.run(['check-ignore', '-q', '--', params.path]);
+        if (ignored.code === 1) return synthesizeUntrackedDiff(this.root, params.path);
+        return null;
+      }
+      args = ['diff', '--no-color', '--no-ext-diff', '--unified=3', '--', ...paths];
+    } else if (params.scope === 'staged') {
+      args = ['diff', '--cached', '--no-color', '--no-ext-diff', '--unified=3', '--', ...paths];
+    } else if (params.scope === 'compare') {
+      const base = assertRef(params.base ?? '');
+      args = params.workingTree
+        ? ['diff', '--no-color', '--no-ext-diff', '--unified=3', '-M', base, '--', ...paths]
+        : [
+            'diff',
+            '--no-color',
+            '--no-ext-diff',
+            '--unified=3',
+            '-M',
+            base,
+            assertRef(params.head ?? ''),
+            '--',
+            ...paths,
+          ];
+    } else {
+      if (!params.sha) throw new GitError('A commit SHA is required.', '', 'git diff');
+      const { revision, base } = await this.commitDiffBase(params.sha, params.parent);
+      args = base
+        ? ['diff', '--no-color', '--no-ext-diff', '--unified=3', base, revision, '--', ...paths]
+        : ['show', '--format=', '--no-color', '--no-ext-diff', '--unified=3', revision, '--', ...paths];
+    }
+
+    const result = await this.run(args);
+    if (result.code !== 0 && result.code !== 1) {
+      throw new GitError('Could not read the file diff.', result.stderr, `git ${args.join(' ')}`);
+    }
+    const files = parseUnifiedDiff(result.stdout);
+    return (
+      files.find(
+        (f) =>
+          f.path === params.path ||
+          f.oldPath === params.origPath ||
+          f.oldPath === params.path ||
+          f.newPath === params.path,
+      ) ??
+      files[0] ??
+      null
+    );
+  }
+
+  async stage(entries: GitPathParam[]): Promise<GitActionResult> {
+    const paths = uniquePaths(entries);
+    if (paths.length === 0) return { ok: true };
+    const result = await this.run(['add', '-A', '--', ...paths]);
+    if (result.code !== 0) return failure(result, `git add -- ${paths.join(' ')}`);
+    return { ok: true };
+  }
+
+  async unstage(entries: GitPathParam[]): Promise<GitActionResult> {
+    const paths = uniquePaths(entries);
+    if (paths.length === 0) return { ok: true };
+    const head = await this.run(['rev-parse', '--verify', 'HEAD']);
+    const args =
+      head.code === 0
+        ? ['restore', '--staged', '--', ...paths]
+        : ['rm', '-r', '--cached', '--quiet', '--', ...paths];
+    const result = await this.run(args);
+    if (result.code !== 0) return failure(result, `git ${args.join(' ')}`);
+    return { ok: true };
+  }
+
+  async discard(params: GitDiscardParams): Promise<GitActionResult> {
+    const tracked = await this.run(['ls-files', '--error-unmatch', '--', params.path]);
+    if (tracked.code !== 0) {
+      const target = safeJoin(this.root, params.path);
+      if (!target) return { ok: false, message: 'Path is outside the repository.' };
+      await fs.rm(target, { recursive: true, force: true });
+      return { ok: true };
+    }
+
+    const head = await this.run(['rev-parse', '--verify', 'HEAD']);
+    if (head.code !== 0) {
+      await this.run(['rm', '-r', '--cached', '--quiet', '--', params.path]);
+      const target = safeJoin(this.root, params.path);
+      if (target) await fs.rm(target, { recursive: true, force: true });
+      return { ok: true };
+    }
+
+    const paths = diffPathArgs(params.path, params.origPath);
+    const args =
+      params.scope === 'worktree'
+        ? ['restore', '--worktree', '--', ...paths]
+        : ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...paths];
+    const result = await this.run(args);
+    if (result.code !== 0) return failure(result, `git ${args.join(' ')}`);
+    return { ok: true };
+  }
+
+  async stageHunks(selection: GitHunkSelection): Promise<GitActionResult> {
+    const diff = await this.getFileDiff({
+      path: selection.path,
+      origPath: selection.origPath,
+      scope: 'worktree',
+    });
+    return this.applyHunks(diff, selection.hunkIds, 'stage');
+  }
+
+  async unstageHunks(selection: GitHunkSelection): Promise<GitActionResult> {
+    const diff = await this.getFileDiff({
+      path: selection.path,
+      origPath: selection.origPath,
+      scope: 'staged',
+    });
+    return this.applyHunks(diff, selection.hunkIds, 'unstage');
+  }
+
+  async stageLines(selection: GitLineSelection): Promise<GitActionResult> {
+    const diff = await this.getFileDiff({
+      path: selection.path,
+      origPath: selection.origPath,
+      scope: 'worktree',
+    });
+    return this.applyLines(diff, selection.hunks, 'stage');
+  }
+
+  async unstageLines(selection: GitLineSelection): Promise<GitActionResult> {
+    const diff = await this.getFileDiff({
+      path: selection.path,
+      origPath: selection.origPath,
+      scope: 'staged',
+    });
+    return this.applyLines(diff, selection.hunks, 'unstage');
+  }
+
+  private async applyLines(
+    diff: FileDiff | null,
+    hunks: Array<{ hunkId: string; lines: number[] }>,
+    mode: 'stage' | 'unstage',
+  ): Promise<GitActionResult> {
+    if (!diff) return { ok: false, message: 'No diff found for this file. Refresh and try again.' };
+    if (diff.binary) return { ok: false, message: 'Binary files can only be staged as a whole.' };
+    if (diff.isNew || diff.isDeleted || diff.isRename) {
+      return { ok: false, message: 'This file can only be staged as a whole.' };
+    }
+    if (hunks.every((hunk) => hunk.lines.length === 0)) {
+      return { ok: false, message: 'Select at least one line.' };
+    }
+    const patch = buildLinePatch(diff, hunks, mode);
+    if (!patch.trim()) return { ok: false, message: 'The selected lines produced an empty patch.' };
+    const args =
+      mode === 'stage'
+        ? ['apply', '--cached', '--recount', '--whitespace=nowarn', '-']
+        : ['apply', '--cached', '--reverse', '--recount', '--whitespace=nowarn', '-'];
+    const result = await this.run(args, { input: patch });
+    if (result.code === 0) return { ok: true };
+    return failure(result, `git ${args.join(' ')}`);
+  }
+
+  async discardHunks(selection: GitHunkSelection): Promise<GitActionResult> {
+    const diff = await this.getFileDiff({
+      path: selection.path,
+      origPath: selection.origPath,
+      scope: 'worktree',
+    });
+    return this.applyHunks(diff, selection.hunkIds, 'discard');
+  }
+
+  private async applyHunks(
+    diff: FileDiff | null,
+    hunkIds: string[],
+    mode: 'stage' | 'unstage' | 'discard',
+  ): Promise<GitActionResult> {
+    if (!diff) return { ok: false, message: 'No diff found for this file. Refresh and try again.' };
+    if (diff.binary) return { ok: false, message: 'Binary files can only be staged as a whole.' };
+    if (diff.isNew || diff.isDeleted || diff.isRename) {
+      return { ok: false, message: 'This file can only be staged as a whole.' };
+    }
+    if (hunkIds.length === 0) return { ok: false, message: 'Select at least one hunk.' };
+    const patch = buildPatch(diff, hunkIds);
+    if (!patch.trim()) return { ok: false, message: 'The selected hunks produced an empty patch.' };
+
+    const args =
+      mode === 'stage'
+        ? ['apply', '--cached', '--whitespace=nowarn', '-']
+        : mode === 'unstage'
+          ? ['apply', '--cached', '--reverse', '--whitespace=nowarn', '-']
+          : ['apply', '--reverse', '--whitespace=nowarn', '-'];
+    const result = await this.run(args, { input: patch });
+    if (result.code !== 0) {
+      return {
+        ok: false,
+        message: 'Could not apply the selected hunks.',
+        stderr: result.stderr.trim(),
+      };
+    }
+    return { ok: true };
+  }
+
+  async commit(params: GitCommitParams): Promise<GitActionResult> {
+    const message = params.message.trim();
+    if (!message && !params.amend) return { ok: false, message: 'Enter a commit message.' };
+
+    const args = ['commit'];
+    if (params.amend) args.push('--amend');
+    if (params.signoff) args.push('--signoff');
+    if (params.noVerify) args.push('--no-verify');
+    const author = params.author?.trim();
+    if (author) {
+      if (/[\r\n]/.test(author)) return { ok: false, message: 'The author must be a single line.' };
+      args.push(`--author=${author}`);
+    }
+    const paths = uniquePaths(params.paths ?? []);
+    // Untracked selections need an intent-to-add index entry so `commit --only`
+    // accepts their pathspec; undo it when the commit itself fails.
+    const intentToAdd: string[] = [];
+    for (const file of paths) {
+      const tracked = await this.run(['ls-files', '--error-unmatch', '--', file]);
+      if (tracked.code === 0) continue;
+      const target = safeJoin(this.root, file);
+      const stat = target ? await fs.stat(target).catch(() => null) : null;
+      if (stat?.isFile()) intentToAdd.push(file);
+    }
+    if (intentToAdd.length > 0) {
+      const intent = await this.run(['add', '-N', '--', ...intentToAdd]);
+      if (intent.code !== 0) return failure(intent, `git add -N -- ${intentToAdd.join(' ')}`);
+    }
+    if (paths.length > 0) args.push('--only');
+    if (message) args.push('-m', message);
+    else if (params.amend) args.push('--no-edit');
+    if (paths.length > 0) args.push('--', ...paths);
+
+    const result = await this.run(args, { timeout: 120_000 });
+    if (result.code !== 0) {
+      if (intentToAdd.length > 0) await this.run(['reset', '-q', '--', ...intentToAdd]);
+      return failure(result, `git ${args.join(' ')}`);
+    }
+
+    if (params.push) {
+      const pushed = await this.push({});
+      if (!pushed.ok) {
+        return { ok: false, message: 'The commit was created, but pushing failed.', stderr: pushed.stderr };
+      }
+    }
+    return { ok: true, message: result.stdout.trim().split('\n')[0] };
+  }
+
+  /** Remote names configured in this repository, in config order. */
+  async remoteNames(): Promise<string[]> {
+    const result = await this.run(['remote'], { quiet: true });
+    if (result.code !== 0) return [];
+    return result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  /**
+   * Remote a default fetch should use: the current branch's configured remote,
+   * then origin, then the first configured remote.
+   */
+  async defaultRemote(): Promise<string | null> {
+    const remotes = await this.remoteNames();
+    if (remotes.length === 0) return null;
+    const branch = await this.run(['symbolic-ref', '--quiet', '--short', 'HEAD'], { quiet: true });
+    const name = branch.code === 0 ? branch.stdout.trim() : '';
+    if (name) {
+      const configured = await this.run(['config', '--get', `branch.${name}.remote`], { quiet: true });
+      const remote = configured.code === 0 ? configured.stdout.trim() : '';
+      if (remote && remotes.includes(remote)) return remote;
+    }
+    return remotes.includes('origin') ? 'origin' : remotes[0]!;
+  }
+
+  async fetch(options: GitFetchOptions = {}): Promise<GitActionResult> {
+    const args = ['fetch'];
+    if (options.tags === 'all') args.push('--tags');
+    else if (options.tags === 'none') args.push('--no-tags');
+    if (options.prune ?? true) args.push('--prune');
+    if (options.remote) args.push(assertRef(options.remote));
+    else if (options.all ?? true) args.push('--all');
+    const result = await this.run(args, { timeout: options.timeoutMs ?? 180_000 });
+    if (result.code !== 0) return failure(result, `git ${args.join(' ')}`);
+    return { ok: true, message: result.stderr.trim() };
+  }
+
+  async pull(params: GitPullParams): Promise<GitActionResult> {
+    const args = [
+      'pull',
+      params.mode === 'rebase' || params.rebase
+        ? '--rebase'
+        : params.mode === 'ff-only'
+          ? '--ff-only'
+          : '--no-rebase',
+    ];
+    // A divergent merge must not wait on an editor window; accept the default message.
+    const result = await this.run(args, { timeout: 180_000, env: { GIT_EDITOR: 'true' } });
+    if (result.code !== 0) return failure(result, `git ${args.join(' ')}`);
+    return { ok: true, message: result.stderr.trim() };
+  }
+
+  async push(params: GitPushParams): Promise<GitActionResult> {
+    const state = await this.getState();
+    if (!state.branch && !params.allTags) return { ok: false, message: 'Cannot push from a detached HEAD.' };
+    const branchRef = params.branch
+      ? state.refs.find((ref) => ref.kind === 'local' && ref.name === params.branch)
+      : undefined;
+    const upstreamRemote = (params.branch ? branchRef?.upstream : state.upstream)?.split('/')[0];
+    const remote = params.remote ? assertRef(params.remote) : (upstreamRemote ?? state.remotes[0]?.name);
+    if (!remote) return { ok: false, message: 'No remote is configured for this repository.' };
+
+    const args = ['push'];
+    if (params.forceWithLease) args.push('--force-with-lease');
+    if (params.tags) args.push('--follow-tags');
+    if (params.allTags) args.push('--tags');
+    if (params.allTags) {
+      args.push(remote);
+    } else if (params.branch) {
+      if (params.setUpstream) args.push('-u', remote, assertRef(params.branch));
+      else args.push(remote, assertRef(params.branch));
+    } else if (!state.upstream || params.setUpstream) {
+      args.push('-u', remote, assertRef(state.branch ?? ''));
+    } else {
+      // Also covers --follow-tags: the current branch is pushed explicitly so
+      // reachable annotated tags travel with it.
+      args.push(remote, assertRef(state.branch ?? ''));
+    }
+    const result = await this.run(args, { timeout: 180_000 });
+    if (result.code !== 0) return failure(result, `git ${args.join(' ')}`);
+    return { ok: true, message: result.stderr.trim() };
+  }
+
+  async checkout(params: GitCheckoutParams): Promise<GitActionResult> {
+    if (params.newBranch) {
+      const result = await this.run(['switch', '-c', assertRef(params.newBranch), assertRef(params.ref)]);
+      return result.code === 0 ? { ok: true } : failure(result, 'git switch -c');
+    }
+    const state = await this.getState();
+    const ref = state.refs.find((r) => r.name === params.ref || r.fullName === params.ref);
+    let args: string[];
+    if (ref?.kind === 'remote') {
+      const local = ref.name.slice(ref.name.indexOf('/') + 1);
+      const localRef = state.refs.find((r) => r.kind === 'local' && r.name === local);
+      args = localRef ? ['switch', local] : ['switch', '-c', local, '--track', ref.name];
+    } else if (ref?.kind === 'tag') {
+      args = ['switch', '--detach', ref.name];
+    } else {
+      args = ['switch', assertRef(params.ref)];
+    }
+    const result = await this.run(args);
+    if (result.code !== 0) {
+      if (ref?.kind === 'tag') {
+        const detached = await this.run(['checkout', '--detach', ref.name]);
+        return detached.code === 0 ? { ok: true } : failure(detached, 'git checkout --detach');
+      }
+      return failure(result, `git ${args.join(' ')}`);
+    }
+    return { ok: true };
+  }
+
+  async createBranch(params: GitBranchParams): Promise<GitActionResult> {
+    const name = assertRef(params.name);
+    const start = assertRef(params.startPoint ?? 'HEAD');
+    const result = await this.run(['branch', name, start]);
+    if (result.code !== 0) return failure(result, `git branch ${name} ${start}`);
+    if (params.checkout) {
+      const switched = await this.run(['switch', name]);
+      if (switched.code !== 0) return failure(switched, `git switch ${name}`);
+    }
+    return { ok: true };
+  }
+
+  async deleteBranch(params: GitDeleteBranchParams): Promise<GitActionResult> {
+    if (params.remote) {
+      const args = [
+        'push',
+        assertRef(params.remote),
+        '--delete',
+        assertRef(params.remoteBranch ?? params.name),
+      ];
+      const result = await this.run(args, { timeout: 120_000 });
+      return result.code === 0 ? { ok: true } : failure(result, `git ${args.join(' ')}`);
+    }
+    const name = assertRef(params.name);
+    const result = await this.run(['branch', params.force ? '-D' : '-d', name]);
+    return result.code === 0 ? { ok: true } : failure(result, `git branch -d ${name}`);
+  }
+
+  async renameBranch(params: GitRenameBranchParams): Promise<GitActionResult> {
+    const result = await this.run(['branch', '-m', assertRef(params.from), assertRef(params.to)]);
+    return result.code === 0 ? { ok: true } : failure(result, 'git branch -m');
+  }
+
+  async merge(params: GitMergeParams): Promise<GitActionResult> {
+    const ref = assertRef(params.ref);
+    const args = ['merge', '--no-edit'];
+    if (params.noFf) args.push('--no-ff');
+    args.push(ref);
+    const result = await this.run(args, { timeout: 120_000, env: { GIT_EDITOR: 'true' } });
+    return result.code === 0
+      ? { ok: true, message: result.stdout.trim() }
+      : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async rebase(params: GitRebaseParams): Promise<GitActionResult> {
+    const ref = assertRef(params.ref);
+    const result = await this.run(['rebase', ref], { timeout: 120_000 });
+    return result.code === 0
+      ? { ok: true, message: result.stdout.trim() }
+      : failure(result, `git rebase ${ref}`);
+  }
+
+  async abortOperation(): Promise<GitActionResult> {
+    const state = await this.getState();
+    const commands: Record<Exclude<GitOperation, null>, string[]> = {
+      merge: ['merge', '--abort'],
+      rebase: ['rebase', '--abort'],
+      'cherry-pick': ['cherry-pick', '--abort'],
+      revert: ['revert', '--abort'],
+    };
+    if (!state.operation) return { ok: false, message: 'No operation is in progress.' };
+    const args = commands[state.operation];
+    const result = await this.run(args, state.operation === 'rebase' ? { env: this.rebaseEnv() } : {});
+    await this.cleanupRebaseHelper();
+    return result.code === 0 ? { ok: true } : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async continueOperation(): Promise<GitActionResult> {
+    const state = await this.getState();
+    if (!state.operation) return { ok: false, message: 'No operation is in progress.' };
+    const commands: Record<Exclude<GitOperation, null>, string[]> = {
+      merge: ['merge', '--continue'],
+      rebase: ['rebase', '--continue'],
+      'cherry-pick': ['cherry-pick', '--continue'],
+      revert: ['revert', '--continue'],
+    };
+    const operation = state.operation;
+    const args = commands[operation];
+    const env = operation === 'rebase' ? this.rebaseEnv() : { GIT_EDITOR: 'true' };
+    const result = await this.run(args, { timeout: 180_000, env });
+    if (result.code === 0) await this.cleanupRebaseHelper();
+    return result.code === 0
+      ? { ok: true, message: result.stdout.trim() || result.stderr.trim() }
+      : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async skipOperation(): Promise<GitActionResult> {
+    const state = await this.getState();
+    if (!state.operation) return { ok: false, message: 'No operation is in progress.' };
+    if (state.operation === 'merge')
+      return { ok: false, message: 'A merge cannot be skipped; abort it instead.' };
+    const args = [state.operation, '--skip'];
+    const env = state.operation === 'rebase' ? this.rebaseEnv() : {};
+    const result = await this.run(args, { timeout: 180_000, env });
+    if (result.code === 0) await this.cleanupRebaseHelper();
+    return result.code === 0 ? { ok: true } : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async cherryPick(sha: string): Promise<GitActionResult> {
+    const result = await this.run(['cherry-pick', assertSha(sha)], { timeout: 120_000 });
+    return result.code === 0 ? { ok: true } : failure(result, `git cherry-pick ${sha}`);
+  }
+
+  async cherryPickMany(shas: string[]): Promise<GitActionResult> {
+    const revisions = shas.map((sha) => assertSha(sha));
+    if (revisions.length === 0) return { ok: false, message: 'Select at least one commit.' };
+    const result = await this.run(['cherry-pick', ...revisions], { timeout: 180_000 });
+    return result.code === 0 ? { ok: true } : failure(result, `git cherry-pick ${revisions.join(' ')}`);
+  }
+
+  async revertCommit(sha: string): Promise<GitActionResult> {
+    const result = await this.run(['revert', '--no-edit', assertSha(sha)], { timeout: 120_000 });
+    return result.code === 0 ? { ok: true } : failure(result, `git revert ${sha}`);
+  }
+
+  async revertMany(shas: string[]): Promise<GitActionResult> {
+    const revisions = shas.map((sha) => assertSha(sha));
+    if (revisions.length === 0) return { ok: false, message: 'Select at least one commit.' };
+    const result = await this.run(['revert', '--no-edit', ...revisions], { timeout: 180_000 });
+    return result.code === 0 ? { ok: true } : failure(result, `git revert ${revisions.join(' ')}`);
+  }
+
+  async rewordCommit(sha: string, message: string): Promise<GitActionResult> {
+    const revision = assertSha(sha);
+    const text = message.trim();
+    if (!text) return { ok: false, message: 'Enter a commit message.' };
+    const head = await this.run(['rev-parse', 'HEAD']);
+    if (head.code === 0 && head.stdout.trim() === revision) {
+      // `--only` rewrites the message without folding anything already staged.
+      const result = await this.run(['commit', '--amend', '--only', '-m', text], { timeout: 120_000 });
+      return result.code === 0 ? { ok: true } : failure(result, 'git commit --amend');
+    }
+    const plan = await this.planFromCommit(revision);
+    const steps = plan.plan.commits.map<GitRebaseStep>((commit) =>
+      commit.sha === revision
+        ? { sha: commit.sha, action: 'reword', message: text }
+        : { sha: commit.sha, action: 'pick' },
+    );
+    return this.startRebase(plan.plan, steps);
+  }
+
+  async fixupCommit(params: GitFixupParams): Promise<GitActionResult> {
+    const sha = assertSha(params.sha);
+    const target = assertSha(params.target);
+    if (sha === target) return { ok: false, message: 'Pick a different target commit.' };
+    const ancestor = await this.run(['merge-base', '--is-ancestor', target, sha]);
+    if (ancestor.code !== 0) {
+      return { ok: false, message: 'The target commit must be an older commit on this branch.' };
+    }
+    const plan = await this.planFromCommit(target);
+    const index = plan.plan.commits.findIndex((commit) => commit.sha === sha);
+    const targetIndex = plan.plan.commits.findIndex((commit) => commit.sha === target);
+    if (index === -1 || targetIndex === -1) {
+      return { ok: false, message: 'Both commits must be on the current branch.' };
+    }
+    const steps: GitRebaseStep[] = [];
+    for (const commit of plan.plan.commits) {
+      if (commit.sha === sha) continue;
+      steps.push({ sha: commit.sha, action: 'pick' });
+      if (commit.sha === target) steps.push({ sha, action: 'fixup' });
+    }
+    return this.startRebase(plan.plan, steps);
+  }
+
+  async dropCommits(params: GitDropParams): Promise<GitActionResult> {
+    const targets = new Set(params.shas.map((sha) => assertSha(sha)));
+    if (targets.size === 0) return { ok: false, message: 'Select at least one commit.' };
+    const order = await this.firstParentOrder();
+    const selected = [...targets].map((sha) => ({ sha, index: order.indexOf(sha) }));
+    if (selected.some((item) => item.index === -1)) {
+      return { ok: false, message: 'Only commits on the current branch can be dropped.' };
+    }
+    const oldest = selected.reduce((best, item) => (item.index > best.index ? item : best));
+    const plan = await this.planFromCommit(oldest.sha);
+    const planShas = new Set(plan.plan.commits.map((commit) => commit.sha));
+    if ([...targets].some((sha) => !planShas.has(sha))) {
+      return { ok: false, message: 'The selected commits are not part of one linear branch.' };
+    }
+    const steps = plan.plan.commits.map<GitRebaseStep>((commit) => ({
+      sha: commit.sha,
+      action: targets.has(commit.sha) ? 'drop' : 'pick',
+    }));
+    return this.startRebase(plan.plan, steps);
+  }
+
+  async squashCommits(params: GitSquashParams): Promise<GitActionResult> {
+    const message = params.message.trim();
+    if (!message) return { ok: false, message: 'Enter a commit message for the squashed commit.' };
+    const targets = new Set(params.shas.map((sha) => assertSha(sha)));
+    if (targets.size < 2) return { ok: false, message: 'Select at least two commits to squash.' };
+    const order = await this.firstParentOrder();
+    const selected = [...targets].map((sha) => ({ sha, index: order.indexOf(sha) }));
+    if (selected.some((item) => item.index === -1)) {
+      return { ok: false, message: 'Only commits on the current branch can be squashed.' };
+    }
+    const indexes = selected.map((item) => item.index).sort((a, b) => a - b);
+    for (let k = 1; k < indexes.length; k++) {
+      if (indexes[k] !== indexes[k - 1]! + 1) {
+        return { ok: false, message: 'Select consecutive commits on the current branch to squash.' };
+      }
+    }
+    const oldest = selected.reduce((best, item) => (item.index > best.index ? item : best));
+    const plan = await this.planFromCommit(oldest.sha);
+    const planShas = new Set(plan.plan.commits.map((commit) => commit.sha));
+    if ([...targets].some((sha) => !planShas.has(sha))) {
+      return { ok: false, message: 'The selected commits are not part of one linear branch.' };
+    }
+    const steps = plan.plan.commits.map<GitRebaseStep>((commit) => {
+      if (!targets.has(commit.sha)) return { sha: commit.sha, action: 'pick' };
+      if (commit.sha === oldest.sha) return { sha: commit.sha, action: 'pick' };
+      return { sha: commit.sha, action: 'squash', message };
+    });
+    return this.startRebase(plan.plan, steps);
+  }
+
+  async rebasePlan(params: GitRebasePlanParams): Promise<GitRebasePlan> {
+    const root = Boolean(params.root);
+    const base = params.base ? assertSha(params.base) : undefined;
+    if (!root && !base) throw new GitError('A base commit is required.', '', 'git rebase -i');
+    if (base) {
+      const ancestor = await this.run(['merge-base', '--is-ancestor', base, 'HEAD']);
+      if (ancestor.code !== 0)
+        throw new GitError('The base commit is not on the current branch.', '', 'git rebase -i');
+    }
+    const range = root ? ['HEAD'] : [`${base}..HEAD`];
+    const result = await this.run([
+      'log',
+      '--reverse',
+      '--topo-order',
+      '--format=%H%x00%s%x00%an%x00%ct%x1e',
+      ...range,
+    ]);
+    if (result.code !== 0) throw new GitError('Could not build the rebase plan.', result.stderr, 'git log');
+    const commits: GitRebaseCommit[] = result.stdout
+      .split('\x1e')
+      .map((record) => record.replace(/^\n/, '').trim())
+      .filter(Boolean)
+      .map((record) => {
+        const [sha = '', subject = '', author = '', time = '0'] = record.split('\0');
+        return { sha, subject, author, time: Number(time) || 0 };
+      })
+      .filter((commit) => commit.sha.length > 0);
+    return { base, root, commits };
+  }
+
+  async interactiveRebase(params: GitInteractiveRebaseParams): Promise<GitActionResult> {
+    const plan = await this.rebasePlan({ base: params.base, root: params.root });
+    const steps = params.steps.map<GitRebaseStep>((step) => {
+      if (!REBASE_ACTIONS.has(step.action)) {
+        throw new GitError(`Unsupported rebase action: ${String(step.action)}`, '', 'git rebase -i');
+      }
+      // An empty message means "keep what git prepares"; never commit an empty message.
+      const message = step.message?.trim() ? step.message : undefined;
+      return {
+        sha: assertSha(step.sha),
+        action: step.action,
+        ...(message !== undefined ? { message } : {}),
+      };
+    });
+    const planShas = new Set(plan.commits.map((commit) => commit.sha));
+    const stepShas = new Set(steps.map((step) => step.sha));
+    if (
+      steps.length !== plan.commits.length ||
+      planShas.size !== stepShas.size ||
+      [...planShas].some((sha) => !stepShas.has(sha))
+    ) {
+      return { ok: false, message: 'The rebase plan must include each commit exactly once.' };
+    }
+    const firstKept = steps.findIndex((step) => step.action !== 'drop');
+    if (
+      steps.some((step, index) => (step.action === 'squash' || step.action === 'fixup') && index <= firstKept)
+    ) {
+      return { ok: false, message: 'The first kept commit cannot be squashed or fixed up.' };
+    }
+    return this.startRebase(plan, steps);
+  }
+
+  private async planFromCommit(sha: string): Promise<{ plan: GitRebasePlan }> {
+    const parent = await this.run(['rev-parse', '--verify', '--quiet', `${sha}^`]);
+    if (parent.code === 0) {
+      const base = parent.stdout.trim();
+      return { plan: await this.rebasePlan({ base }) };
+    }
+    return { plan: await this.rebasePlan({ root: true }) };
+  }
+
+  private async firstParentOrder(): Promise<string[]> {
+    const result = await this.run(['rev-list', '--first-parent', 'HEAD']);
+    if (result.code !== 0) return [];
+    return result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  private rebaseEnv(): Record<string, string> {
+    return this.rebaseHelper?.env ?? { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' };
+  }
+
+  private async cleanupRebaseHelper(): Promise<void> {
+    const helper = this.rebaseHelper;
+    this.rebaseHelper = null;
+    if (helper) await fs.rm(helper.dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  private async startRebase(plan: GitRebasePlan, steps: GitRebaseStep[]): Promise<GitActionResult> {
+    const state = await this.getState();
+    if (state.operation) {
+      return { ok: false, message: `Finish or abort the ${state.operation} in progress first.` };
+    }
+    const range = plan.root ? ['HEAD'] : [`${plan.base}..HEAD`];
+    const merges = await this.run(['rev-list', '--merges', ...range]);
+    if (merges.stdout.trim()) {
+      return { ok: false, message: 'Rewriting history with merge commits is not supported here.' };
+    }
+    const [allRange, localRange] = await Promise.all([
+      this.run(['rev-list', ...range]),
+      this.run(['rev-list', ...range, '--not', '--remotes']),
+    ]);
+    const count = (value: string) => value.split('\n').filter((line) => line.trim()).length;
+    if (count(allRange.stdout) !== count(localRange.stdout)) {
+      return { ok: false, message: 'Some commits in this range are already on a remote branch.' };
+    }
+    await this.cleanupRebaseHelper();
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'lattice-rebase-'));
+    const statePath = path.join(dir, 'state.json');
+    const sequencePath = path.join(dir, 'sequence.cjs');
+    const editPath = path.join(dir, 'edit.cjs');
+    const edits: Array<string | null> = [];
+    for (const step of steps) {
+      if (step.action === 'reword' || step.action === 'squash') {
+        edits.push(step.message ?? null);
+      }
+    }
+    await fs.writeFile(
+      statePath,
+      JSON.stringify({
+        steps: steps.map((step) => ({ action: step.action, sha: step.sha })),
+        edits,
+        editIndex: 0,
+      }),
+    );
+    await fs.writeFile(
+      sequencePath,
+      [
+        "const fs = require('node:fs');",
+        'const statePath = process.argv[2];',
+        'const todoPath = process.argv[3];',
+        "const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));",
+        "const lines = ['# Lattice interactive rebase todo', ...state.steps.map((step) => `${step.action} ${step.sha}`)];",
+        "fs.writeFileSync(todoPath, lines.join('\\n') + '\\n');",
+      ].join('\n'),
+    );
+    await fs.writeFile(
+      editPath,
+      [
+        "const fs = require('node:fs');",
+        'const statePath = process.argv[2];',
+        'const messagePath = process.argv[3];',
+        "const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));",
+        'const message = state.edits[state.editIndex] ?? null;',
+        'state.editIndex += 1;',
+        "if (typeof message === 'string') fs.writeFileSync(messagePath, message.endsWith('\\n') ? message : message + '\\n');",
+        'fs.writeFileSync(statePath, JSON.stringify(state));',
+      ].join('\n'),
+    );
+    const env = {
+      GIT_SEQUENCE_EDITOR: `"${process.execPath}" "${sequencePath}" "${statePath}"`,
+      GIT_EDITOR: `"${process.execPath}" "${editPath}" "${statePath}"`,
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    this.rebaseHelper = { dir, env };
+    // --autostash keeps uncommitted work safe while local commits are replayed.
+    const args = ['rebase', '-i', '--autostash', ...(plan.root ? ['--root'] : [plan.base!])];
+    const result = await this.run(args, { env, timeout: 180_000 });
+    if (result.code === 0) {
+      await this.cleanupRebaseHelper();
+      return { ok: true, message: result.stdout.trim() || result.stderr.trim() };
+    }
+    const after = await this.getState();
+    if (after.operation !== 'rebase') await this.cleanupRebaseHelper();
+    return failure(result, `git ${args.join(' ')}`);
+  }
+
+  async reset(params: GitResetParams): Promise<GitActionResult> {
+    const flag =
+      params.mode === 'hard'
+        ? '--hard'
+        : params.mode === 'soft'
+          ? '--soft'
+          : params.mode === 'keep'
+            ? '--keep'
+            : '--mixed';
+    const result = await this.run(['reset', flag, assertSha(params.sha)]);
+    return result.code === 0 ? { ok: true } : failure(result, `git reset ${flag} ${params.sha}`);
+  }
+
+  async createTag(params: GitTagParams): Promise<GitActionResult> {
+    const name = assertRef(params.name.trim());
+    const check = await this.run(['check-ref-format', `refs/tags/${name}`]);
+    if (check.code !== 0) return { ok: false, message: 'Invalid tag name.' };
+    const args = params.message ? ['tag', '-a', name, '-m', params.message] : ['tag', name];
+    if (params.sha) args.push(assertSha(params.sha));
+    const result = await this.run(args);
+    return result.code === 0 ? { ok: true } : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async deleteTag(name: string): Promise<GitActionResult> {
+    const tag = assertRef(name);
+    const result = await this.run(['tag', '-d', tag]);
+    return result.code === 0 ? { ok: true } : failure(result, `git tag -d ${tag}`);
+  }
+
+  async stash(params: GitStashParams): Promise<GitActionResult | GitStashEntry[]> {
+    if (params.action === 'list') {
+      const result = await this.run(['stash', 'list', '--format=%gd%x00%H%x00%ct%x00%s']);
+      if (result.code !== 0) return failure(result, 'git stash list');
+      return parseStashList(result.stdout);
+    }
+    if (params.action === 'push') {
+      const args = ['stash', 'push'];
+      if (params.includeUntracked) args.push('--include-untracked');
+      if (params.message) args.push('-m', params.message);
+      const result = await this.run(args);
+      return result.code === 0 ? { ok: true } : failure(result, `git ${args.join(' ')}`);
+    }
+    if (params.action !== 'pop' && params.action !== 'apply' && params.action !== 'drop') {
+      return { ok: false, message: 'Unsupported stash action.' };
+    }
+    const index =
+      params.index !== undefined && Number.isInteger(params.index) && params.index >= 0 ? params.index : 0;
+    const result = await this.run(['stash', params.action, `stash@{${index}}`]);
+    return result.code === 0 ? { ok: true } : failure(result, `git stash ${params.action}`);
+  }
+
+  async blame(relativePath: string): Promise<GitBlameResult> {
+    const result = await this.run(['blame', '--line-porcelain', '-w', '-M', '-C', '--', relativePath]);
+    if (result.code !== 0) {
+      throw new GitError('Could not read blame for this file.', result.stderr, `git blame ${relativePath}`);
+    }
+    return { path: relativePath, lines: parseBlame(result.stdout) };
+  }
+
+  async fileHistory(relativePath: string, limit = 100): Promise<GitFileHistoryResult> {
+    const count = Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 100, 1000));
+    const result = await this.run([
+      'log',
+      '--follow',
+      '-n',
+      String(count),
+      '--format=%H%x00%an%x00%at%x00%s%x1e',
+      '--',
+      relativePath,
+    ]);
+    if (result.code !== 0) {
+      throw new GitError('Could not read file history.', result.stderr, `git log --follow ${relativePath}`);
+    }
+    const entries = result.stdout
+      .split('\x1e')
+      .map((record) => record.replace(/^\n/, '').trim())
+      .filter(Boolean)
+      .map((record) => {
+        const [sha, author, time, subject] = record.split('\x00');
+        return {
+          sha: sha ?? '',
+          author: author ?? '',
+          time: Number(time ?? 0),
+          subject: subject ?? '',
+          status: '',
+        };
+      })
+      .filter((entry) => entry.sha);
+    return { path: relativePath, entries };
+  }
+
+  async discardMany(
+    params: GitDiscardManyParams,
+    scope: 'all' | 'worktree' = 'all',
+  ): Promise<GitActionResult> {
+    if (params.entries.length === 0) return { ok: true };
+    const errors: string[] = [];
+    for (const entry of params.entries) {
+      const result = await this.discard({
+        path: entry.path,
+        origPath: entry.origPath,
+        scope: entry.scope ?? params.scope ?? scope,
+      });
+      if (!result.ok) errors.push(result.stderr || result.message || entry.path);
+    }
+    if (errors.length === 0) return { ok: true };
+    return {
+      ok: false,
+      message: `${errors.length} of ${params.entries.length} files could not be discarded.`,
+      stderr: errors.join('\n'),
+    };
+  }
+
+  async resolveConflict(params: GitResolveConflictParams): Promise<GitActionResult> {
+    const flag = params.side === 'ours' ? '--ours' : '--theirs';
+    const path = params.path;
+    const take = await this.run(['checkout', flag, '--', path]);
+    if (take.code !== 0) {
+      // One side deleted the file: taking that side means removing the path.
+      const removed = await this.run(['rm', '-f', '--', path]);
+      if (removed.code === 0) return { ok: true };
+      return failure(take, `git checkout ${flag} -- ${path}`);
+    }
+    const staged = await this.run(['add', '--', path]);
+    return staged.code === 0 ? { ok: true } : failure(staged, `git add -- ${path}`);
+  }
+
+  async discardLines(selection: GitLineSelection): Promise<GitActionResult> {
+    const diff = await this.getFileDiff({
+      path: selection.path,
+      origPath: selection.origPath,
+      scope: 'worktree',
+    });
+    if (!diff) return { ok: false, message: 'No diff found for this file. Refresh and try again.' };
+    if (diff.binary) return { ok: false, message: 'Binary files can only be discarded as a whole.' };
+    if (diff.isNew || diff.isDeleted || diff.isRename) {
+      return { ok: false, message: 'This file can only be discarded as a whole.' };
+    }
+    if (selection.hunks.every((hunk) => hunk.lines.length === 0)) {
+      return { ok: false, message: 'Select at least one line.' };
+    }
+    // Unselected additions stay as context so the reversed patch still matches
+    // the working tree when discarded lines sit next to kept ones.
+    const patch = buildLinePatch(diff, selection.hunks, 'unstage');
+    if (!patch.trim()) return { ok: false, message: 'The selected lines produced an empty patch.' };
+    const args = ['apply', '--reverse', '--recount', '--whitespace=nowarn', '-'];
+    const result = await this.run(args, { input: patch });
+    if (result.code !== 0) return failure(result, `git ${args.join(' ')}`);
+    return { ok: true };
+  }
+
+  async createPatch(params: GitPatchParams): Promise<string> {
+    const paths = params.paths && params.paths.length > 0 ? uniquePaths(params.paths) : [];
+    let args: string[];
+    if (params.scope === 'commit') {
+      const sha = assertSha(params.sha ?? '');
+      args = ['show', '--format=fuller', '--patch', '--binary', '--no-color', '--no-ext-diff', sha];
+      if (paths.length > 0) args.push('--', ...paths);
+    } else if (params.scope === 'staged') {
+      args = ['diff', '--cached', '--no-color', '--no-ext-diff', '--binary', '--full-index'];
+      if (paths.length > 0) args.push('--', ...paths);
+    } else {
+      const head = await this.run(['rev-parse', '--verify', 'HEAD']);
+      args = [
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--binary',
+        '--full-index',
+        head.code === 0 ? 'HEAD' : '--cached',
+      ];
+      if (paths.length > 0) args.push('--', ...paths);
+    }
+    const result = await this.run(args);
+    if (result.code !== 0 && result.code !== 1) {
+      throw new GitError('Could not create the patch.', result.stderr, `git ${args.join(' ')}`);
+    }
+    if (params.scope !== 'local') return result.stdout;
+    // `git diff` omits untracked files; add them so a local patch can be applied elsewhere.
+    let untracked: string[] = [];
+    if (paths.length > 0) {
+      for (const file of paths) {
+        const tracked = await this.run(['ls-files', '--error-unmatch', '--', file]);
+        if (tracked.code !== 0) untracked.push(file);
+      }
+    } else {
+      const others = await this.run(['ls-files', '--others', '--exclude-standard']);
+      if (others.code === 0)
+        untracked = others.stdout
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+    }
+    const chunks = [result.stdout];
+    for (const file of untracked) {
+      const target = safeJoin(this.root, file);
+      const stat = target ? await fs.stat(target).catch(() => null) : null;
+      if (!stat?.isFile()) continue;
+      const extra = await this.run([
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--binary',
+        '--full-index',
+        '--no-index',
+        '--',
+        '/dev/null',
+        file,
+      ]);
+      if ((extra.code === 0 || extra.code === 1) && extra.stdout.trim()) chunks.push(extra.stdout);
+    }
+    return chunks.filter((chunk) => chunk.trim()).join('\n');
+  }
+
+  async applyPatch(patch: string): Promise<GitApplyPatchResult> {
+    if (!patch.trim()) return { ok: false, message: 'The patch is empty.' };
+    const args = ['apply', '--whitespace=nowarn', '--binary', '-'];
+    const result = await this.run(args, { input: patch });
+    if (result.code !== 0) return failure(result, 'git apply');
+    return { ok: true };
+  }
+
+  async compare(params: GitCompareParams): Promise<GitCompareResult> {
+    const base = assertRef(params.base);
+    const workingTree = Boolean(params.workingTree);
+    const head = workingTree ? undefined : assertRef(params.head ?? '');
+    const range = workingTree ? [base] : [base, head!];
+    const [nameStatus, numstat] = await Promise.all([
+      this.run(['diff', '--name-status', '-z', '-M', ...range, '--']),
+      this.run(['diff', '--numstat', '-z', '-M', ...range, '--']),
+    ]);
+    const stats = parseNumstat(numstat.stdout);
+    const files = parseNameStatusZ(nameStatus.stdout).map((file) => {
+      const stat = stats.get(file.path) ?? (file.origPath ? stats.get(file.origPath) : undefined);
+      return {
+        ...file,
+        additions: stat?.additions ?? null,
+        deletions: stat?.deletions ?? null,
+        binary: stat?.binary ?? false,
+      };
+    });
+    return { base, ...(head ? { head } : {}), workingTree, files };
+  }
+
+  async worktrees(): Promise<GitWorktree[]> {
+    const result = await this.run(['worktree', 'list', '--porcelain']);
+    if (result.code !== 0) return [];
+    const entries: GitWorktree[] = [];
+    let current: Partial<GitWorktree> = {};
+    const push = () => {
+      if (!current.path) {
+        current = {};
+        return;
+      }
+      entries.push({
+        path: current.path,
+        head: current.head ?? null,
+        branch: current.branch ?? null,
+        detached: Boolean(current.detached),
+        isMain: entries.length === 0,
+        ...(current.locked ? { locked: true } : {}),
+        ...(current.prunable ? { prunable: true } : {}),
+      });
+      current = {};
+    };
+    for (const line of result.stdout.split('\n')) {
+      if (!line.trim()) {
+        push();
+        continue;
+      }
+      const space = line.indexOf(' ');
+      const key = space === -1 ? line : line.slice(0, space);
+      const value = space === -1 ? '' : line.slice(space + 1);
+      if (key === 'worktree') current.path = value;
+      else if (key === 'HEAD') current.head = value;
+      else if (key === 'branch') current.branch = value.replace(/^refs\/heads\//, '');
+      else if (key === 'detached') current.detached = true;
+      else if (key === 'locked') current.locked = true;
+      else if (key === 'prunable') current.prunable = true;
+    }
+    push();
+    return entries;
+  }
+
+  async addWorktree(params: GitWorktreeAddParams): Promise<GitActionResult> {
+    const target = params.path.trim();
+    const branch = assertRef(params.branch.trim());
+    if (!target || /[\r\n]/.test(target))
+      return { ok: false, message: 'Choose a valid folder for the worktree.' };
+    const args = params.create
+      ? ['worktree', 'add', '-b', branch, target, 'HEAD']
+      : ['worktree', 'add', target, branch];
+    const result = await this.run(args, { timeout: 120_000 });
+    return result.code === 0
+      ? { ok: true, message: result.stderr.trim() || result.stdout.trim() }
+      : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async removeWorktree(params: GitWorktreeRemoveParams): Promise<GitActionResult> {
+    const args = ['worktree', 'remove'];
+    if (params.force) args.push('--force');
+    args.push(params.path);
+    const result = await this.run(args, { timeout: 120_000 });
+    return result.code === 0 ? { ok: true } : failure(result, `git ${args.join(' ')}`);
+  }
+
+  async cherryPickFile(params: GitFileChangesParams): Promise<GitActionResult> {
+    return this.applyCommitFileChanges(params, false);
+  }
+
+  async revertFile(params: GitFileChangesParams): Promise<GitActionResult> {
+    return this.applyCommitFileChanges(params, true);
+  }
+
+  private async applyCommitFileChanges(
+    params: GitFileChangesParams,
+    reverse: boolean,
+  ): Promise<GitActionResult> {
+    const { revision, base } = await this.commitDiffBase(params.sha);
+    const paths = diffPathArgs(params.path, params.origPath);
+    const args = base
+      ? ['diff', '--no-color', '--no-ext-diff', '--binary', base, revision, '--', ...paths]
+      : ['show', '--format=', '--no-color', '--no-ext-diff', '--binary', revision, '--', ...paths];
+    const patch = await this.run(args);
+    if (patch.code !== 0) return failure(patch, `git ${args.join(' ')}`);
+    if (!patch.stdout.trim()) return { ok: false, message: 'This commit has no changes for this file.' };
+    const applyArgs = ['apply', ...(reverse ? ['--reverse'] : []), '--whitespace=nowarn', '--3way', '-'];
+    let result = await this.run(applyArgs, { input: patch.stdout });
+    if (result.code !== 0 && /3-way|--3way/i.test(result.stderr)) {
+      result = await this.run(['apply', ...(reverse ? ['--reverse'] : []), '--whitespace=nowarn', '-'], {
+        input: patch.stdout,
+      });
+    }
+    return result.code === 0 ? { ok: true } : failure(result, 'git apply');
+  }
+
+  async deleteBranches(params: GitDeleteBranchesParams): Promise<GitActionResult> {
+    const names = params.names.map((name) => assertRef(name));
+    if (names.length === 0) return { ok: true };
+    const errors: string[] = [];
+    for (const name of names) {
+      const result = await this.run(['branch', params.force ? '-D' : '-d', name]);
+      if (result.code !== 0) errors.push(result.stderr.trim() || `Could not delete ${name}.`);
+    }
+    if (errors.length === 0) return { ok: true };
+    return {
+      ok: false,
+      message: `${errors.length} of ${names.length} branches could not be deleted.`,
+      stderr: errors.join('\n'),
+    };
+  }
+
+  async addRemote(params: GitAddRemoteParams): Promise<GitActionResult> {
+    const name = assertRef(params.name.trim());
+    const url = params.url.trim();
+    if (!url || /[\r\n]/.test(url)) return { ok: false, message: 'Enter a valid remote URL.' };
+    const result = await this.run(['remote', 'add', name, url]);
+    return result.code === 0 ? { ok: true } : failure(result, `git remote add ${name} ${url}`);
+  }
+}
+
+function assertSha(value: string): string {
+  if (!/^[0-9a-f]{4,40}$/i.test(value)) throw new GitError('Invalid revision.', '', 'git');
+  return value;
+}
+
+function assertRef(value: string): string {
+  if (!value || value.startsWith('-') || /[\0\n\r]/.test(value)) {
+    throw new GitError('Invalid reference name.', '', 'git');
+  }
+  return value;
+}
+
+function execGit(cwd: string, args: string[], options: GitRunOptions = {}): Promise<GitCommandResult> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      'git',
+      args,
+      {
+        cwd,
+        env: { ...BASE_ENV, ...(options.env ?? {}) },
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: options.timeout ?? 45_000,
+      },
+      (error, stdout, stderr) => {
+        const code =
+          error && typeof (error as { code?: unknown }).code === 'number'
+            ? (error as { code: number }).code
+            : error
+              ? 1
+              : 0;
+        resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code });
+      },
+    );
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.end(options.input);
+    }
+  });
+}
+
+export interface ParsedStatus {
+  oid: string | null;
+  branch: string | null;
+  detached: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  stash: number;
+  entries: GitStatusEntry[];
+}
+
+export function parseStatusV2(raw: string): ParsedStatus {
+  const result: ParsedStatus = {
+    oid: null,
+    branch: null,
+    detached: false,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    stash: 0,
+    entries: [],
+  };
+  const chunks = raw.split('\0');
+  let pendingRenameOriginal: number | null = null;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    if (!chunk) continue;
+
+    if (chunk.startsWith('#')) {
+      for (const header of chunk.split('\n')) {
+        if (header.startsWith('# branch.oid ')) {
+          const value = header.slice('# branch.oid '.length);
+          result.oid = value === '(initial)' ? null : value;
+        } else if (header.startsWith('# branch.head ')) {
+          const value = header.slice('# branch.head '.length);
+          if (value === '(detached)') result.detached = true;
+          else result.branch = value;
+        } else if (header.startsWith('# branch.upstream ')) {
+          result.upstream = header.slice('# branch.upstream '.length);
+        } else if (header.startsWith('# branch.ab ')) {
+          const ab = /\+(\d+) -(\d+)/.exec(header);
+          if (ab) {
+            result.ahead = Number(ab[1]);
+            result.behind = Number(ab[2]);
+          }
+        } else if (header.startsWith('# stash ')) {
+          result.stash = Number(header.slice('# stash '.length)) || 0;
+        }
+      }
+      continue;
+    }
+
+    if (pendingRenameOriginal !== null) {
+      const entry = result.entries[pendingRenameOriginal];
+      if (entry) entry.origPath = chunk;
+      pendingRenameOriginal = null;
+      continue;
+    }
+
+    if (chunk.startsWith('1 ')) {
+      const match = /^1 ([^ ]{2}) ([^ ]{4}) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) (.*)$/.exec(chunk);
+      if (!match) continue;
+      result.entries.push(makeEntry(match[1]!, match[8]!, false));
+    } else if (chunk.startsWith('2 ')) {
+      const match = /^2 ([^ ]{2}) ([^ ]{4}) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) (.*)$/.exec(
+        chunk,
+      );
+      if (!match) continue;
+      result.entries.push(makeEntry(match[1]!, match[9]!, false));
+      pendingRenameOriginal = result.entries.length - 1;
+    } else if (chunk.startsWith('u ')) {
+      const match =
+        /^u ([^ ]{2}) ([^ ]{4}) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+) (.*)$/.exec(chunk);
+      if (!match) continue;
+      result.entries.push(makeEntry(match[1]!, match[10]!, true));
+    } else if (chunk.startsWith('? ')) {
+      const entry = makeEntry('??', chunk.slice(2), false);
+      entry.status = 'untracked';
+      entry.index = '.';
+      entry.worktree = '?';
+      result.entries.push(entry);
+    }
+  }
+
+  return result;
+}
+
+function makeEntry(xy: string, filePath: string, conflicted: boolean): GitStatusEntry {
+  const index = xy[0] ?? '.';
+  const worktree = xy[1] ?? '.';
+  const unmerged = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+  const isConflict = conflicted || unmerged.has(xy);
+  let status: GitChangeStatus;
+  if (isConflict) status = 'unmerged';
+  else if (index === 'R' || worktree === 'R') status = 'renamed';
+  else if (index === 'C' || worktree === 'C') status = 'copied';
+  else if (index === 'A' || worktree === 'A') status = 'added';
+  else if (index === 'D' || worktree === 'D') status = 'deleted';
+  else if (index === 'T' || worktree === 'T') status = 'type-changed';
+  else status = 'modified';
+  return { path: filePath, origPath: undefined, index, worktree, status, conflicted: isConflict };
+}
+
+export function parseRefs(raw: string): GitRef[] {
+  const refs: GitRef[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    const [refName, objectName, peeled, head, upstream, track, subject, authorEmail] = line.split('\0');
+    if (!refName) continue;
+    if (refName === 'refs/stash' || refName.startsWith('refs/notes/') || refName.startsWith('refs/bisect/')) {
+      continue;
+    }
+    let kind: GitRef['kind'];
+    let name: string;
+    if (refName.startsWith('refs/heads/')) {
+      kind = 'local';
+      name = refName.slice('refs/heads/'.length);
+    } else if (refName.startsWith('refs/remotes/')) {
+      if (refName.endsWith('/HEAD')) continue;
+      kind = 'remote';
+      name = refName.slice('refs/remotes/'.length);
+    } else if (refName.startsWith('refs/tags/')) {
+      kind = 'tag';
+      name = refName.slice('refs/tags/'.length);
+    } else {
+      continue;
+    }
+    const sha = peeled && peeled.length > 0 ? peeled : (objectName ?? '');
+    const ahead = Number(/ahead (\d+)/.exec(track ?? '')?.[1] ?? 0);
+    const behind = Number(/behind (\d+)/.exec(track ?? '')?.[1] ?? 0);
+    refs.push({
+      name,
+      fullName: refName,
+      kind,
+      sha,
+      isCurrent: head === '*',
+      upstream: upstream || undefined,
+      ahead,
+      behind,
+      subject: subject || undefined,
+      authorEmail: authorEmail ? authorEmail.replace(/^<|>$/g, '') : undefined,
+    });
+  }
+  return refs;
+}
+
+export function parseLog(
+  raw: string,
+  refs: GitRef[],
+  head: string | null,
+): import('@lattice/protocol').GitCommit[] {
+  const bySha = new Map<string, GitRef[]>();
+  for (const ref of refs) {
+    const list = bySha.get(ref.sha);
+    if (list) list.push(ref);
+    else bySha.set(ref.sha, [ref]);
+  }
+
+  const commits: import('@lattice/protocol').GitCommit[] = [];
+  for (const record of raw.split('\x1e')) {
+    const normalized = record.replace(/^\n/, '');
+    if (!normalized.trim()) continue;
+    const [sha, parents, author, email, authorTime, commitTime, subject, body, signature] =
+      normalized.split('\0');
+    if (!sha) continue;
+    const labels = (bySha.get(sha) ?? [])
+      .map((ref) => ({ name: ref.name, kind: ref.kind }))
+      .sort((a, b) => kindRank(a.kind) - kindRank(b.kind));
+    if (sha === head) labels.unshift({ name: 'HEAD', kind: 'head' });
+    commits.push({
+      sha,
+      parents: parents ? parents.split(' ').filter(Boolean) : [],
+      author: author ?? '',
+      email: email ?? '',
+      authorTime: Number(authorTime ?? 0),
+      commitTime: Number(commitTime ?? 0),
+      subject: subject ?? '',
+      body: (body ?? '').replace(/\n+$/, ''),
+      refs: dedupeLabels(labels),
+      ...(signature && signature !== 'N' ? { signature } : {}),
+    });
+  }
+  return commits;
+}
+
+function kindRank(kind: GitRef['kind']): number {
+  return kind === 'head' ? 0 : kind === 'local' ? 1 : kind === 'remote' ? 2 : 3;
+}
+
+function dedupeLabels(
+  labels: { name: string; kind: GitRef['kind'] }[],
+): { name: string; kind: GitRef['kind'] }[] {
+  const seen = new Set<string>();
+  return labels.filter((label) => {
+    const key = `${label.kind}:${label.name}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function parseStashList(raw: string): GitStashEntry[] {
+  const entries: GitStashEntry[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    const [ref, sha, time, message] = line.split('\0');
+    if (!ref) continue;
+    const index = Number(/stash@\{(\d+)\}/.exec(ref)?.[1] ?? 0);
+    entries.push({ index, ref, sha: sha ?? '', time: Number(time ?? 0), message: message ?? '' });
+  }
+  return entries;
+}
+
+export function parseBlame(raw: string): GitBlameLine[] {
+  const lines: GitBlameLine[] = [];
+  let current: GitBlameLine | null = null;
+  for (const line of raw.split('\n')) {
+    const header = /^([0-9a-f]{40}) (\d+) (\d+)(?: (\d+))?$/.exec(line);
+    if (header) {
+      current = {
+        sha: header[1]!,
+        line: Number(header[3]),
+        originalLine: Number(header[2]),
+        author: '',
+        email: '',
+        time: 0,
+        summary: '',
+        content: '',
+        uncommitted: header[1] === '0000000000000000000000000000000000000000',
+      };
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith('author ')) current.author = line.slice('author '.length);
+    else if (line.startsWith('author-mail '))
+      current.email = line.slice('author-mail '.length).replace(/[<>]/g, '');
+    else if (line.startsWith('author-time ')) current.time = Number(line.slice('author-time '.length));
+    else if (line.startsWith('summary ')) current.summary = line.slice('summary '.length);
+    else if (line.startsWith('\t')) {
+      current.content = line.slice(1);
+      lines.push(current);
+      current = null;
+    }
+  }
+  return lines;
+}
+
+export function parseNameStatusZ(raw: string): GitCommitFile[] {
+  const parts = raw.split('\0');
+  const files: GitCommitFile[] = [];
+  let i = 0;
+  while (i < parts.length) {
+    const statusToken = parts[i++];
+    if (!statusToken) continue;
+    const letter = statusToken[0] ?? 'M';
+    if (letter === 'R' || letter === 'C') {
+      const origPath = parts[i++];
+      const newPath = parts[i++];
+      if (!origPath || !newPath) continue;
+      files.push({
+        path: newPath,
+        origPath,
+        status: letter === 'R' ? 'renamed' : 'copied',
+        additions: null,
+        deletions: null,
+        binary: false,
+      });
+    } else {
+      const filePath = parts[i++];
+      if (!filePath) continue;
+      files.push({
+        path: filePath,
+        status: statusFromLetter(letter),
+        additions: null,
+        deletions: null,
+        binary: false,
+      });
+    }
+  }
+  return files;
+}
+
+function statusFromLetter(letter: string): GitChangeStatus {
+  switch (letter) {
+    case 'A':
+      return 'added';
+    case 'D':
+      return 'deleted';
+    case 'R':
+      return 'renamed';
+    case 'C':
+      return 'copied';
+    case 'T':
+      return 'type-changed';
+    case 'U':
+      return 'unmerged';
+    default:
+      return 'modified';
+  }
+}
+
+interface Numstat {
+  additions: number | null;
+  deletions: number | null;
+  binary: boolean;
+}
+
+export function parseNumstat(raw: string): Map<string, Numstat> {
+  const stats = new Map<string, Numstat>();
+  const parts = raw.split('\0');
+  for (let index = 0; index < parts.length; index++) {
+    const record = parts[index];
+    if (!record) continue;
+    const [add, del, ...rest] = record.split('\t');
+    let filePath = rest.join('\t');
+    if (!filePath) {
+      // With -z, a rename writes its old and new paths as two extra NUL fields.
+      const oldPath = parts[++index];
+      const newPath = parts[++index];
+      if (!oldPath || !newPath) continue;
+      filePath = newPath;
+    }
+    const binary = add === '-' || del === '-';
+    stats.set(filePath, {
+      additions: binary ? null : Number(add ?? 0),
+      deletions: binary ? null : Number(del ?? 0),
+      binary,
+    });
+  }
+  return stats;
+}
+
+export function parseRemotes(raw: string): { name: string; url: string }[] {
+  const remotes = new Map<string, string>();
+  for (const line of raw.split('\n')) {
+    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line.trim());
+    if (!match) continue;
+    if (match[3] === 'fetch') remotes.set(match[1]!, match[2]!);
+  }
+  return [...remotes.entries()].map(([name, url]) => ({ name, url }));
+}
+
+async function detectOperation(gitDir: string): Promise<GitOperation> {
+  if (!gitDir) return null;
+  const exists = async (name: string) => {
+    try {
+      await fs.access(path.join(gitDir, name));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (await exists('MERGE_HEAD')) return 'merge';
+  if ((await exists('rebase-merge')) || (await exists('rebase-apply'))) return 'rebase';
+  if (await exists('CHERRY_PICK_HEAD')) return 'cherry-pick';
+  if (await exists('REVERT_HEAD')) return 'revert';
+  return null;
+}
+
+function failure(result: GitCommandResult, command: string): GitActionResult {
+  const detail = result.stderr.trim() || result.stdout.trim();
+  return { ok: false, message: detail.split('\n')[0] ?? 'Git command failed.', stderr: detail || command };
+}
+
+function uniquePaths(entries: GitPathParam[]): string[] {
+  const paths = new Set<string>();
+  for (const entry of entries) {
+    if (entry.path) paths.add(entry.path);
+    if (entry.origPath) paths.add(entry.origPath);
+  }
+  return [...paths];
+}
+
+function diffPathArgs(filePath: string, origPath?: string): string[] {
+  const args = [filePath];
+  if (origPath && origPath !== filePath) args.push(origPath);
+  return args;
+}
+
+function safeJoin(root: string, relative: string): string | null {
+  const resolved = path.resolve(root, relative);
+  const normalizedRoot = path.resolve(root) + path.sep;
+  return resolved.startsWith(normalizedRoot) || resolved === path.resolve(root) ? resolved : null;
+}
+
+async function synthesizeUntrackedDiff(root: string, relative: string): Promise<FileDiff | null> {
+  const target = safeJoin(root, relative);
+  if (!target) return null;
+  try {
+    const stat = await fs.stat(target);
+    if (!stat.isFile() || stat.size > 5 * 1024 * 1024) return null;
+    const buffer = await fs.readFile(target);
+    if (buffer.includes(0)) return null;
+    const text = buffer.toString('utf8');
+    const hasFinalNewline = text.endsWith('\n');
+    const lines = (hasFinalNewline ? text.slice(0, -1) : text).split('\n');
+    const mode = stat.mode & 0o111 ? '100755' : '100644';
+    const header = [
+      `diff --git a/${relative} b/${relative}`,
+      `new file mode ${mode}`,
+      '--- /dev/null',
+      `+++ b/${relative}`,
+    ];
+    if (text.length === 0) {
+      header.push('@@ -0,0 +1,0 @@');
+      return parseUnifiedDiff(header.join('\n'))[0] ?? null;
+    }
+    header.push(`@@ -0,0 +1,${lines.length} @@`);
+    for (const line of lines) header.push(`+${line}`);
+    if (!hasFinalNewline) header.push('\\ No newline at end of file');
+    return parseUnifiedDiff(header.join('\n'))[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export { unquotePath };

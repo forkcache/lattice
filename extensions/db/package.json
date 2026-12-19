@@ -1,0 +1,197 @@
+{
+  "name": "lattice-db",
+  "displayName": "Lattice Database",
+  "description": "A focused database tool window for VS Code and Cursor, for PostgreSQL and Redis: catalog browser, SQL console, inline editing and key inspection.",
+  "icon": "media/icon.png",
+  "version": "0.20.0",
+  "publisher": "lattice",
+  "license": "MIT",
+  "homepage": "https://github.com/mustafaulker/lattice/blob/main/extensions/db/README.md",
+  "bugs": {
+    "url": "https://github.com/mustafaulker/lattice/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mustafaulker/lattice.git",
+    "directory": "extensions/db"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Other",
+    "Data Science"
+  ],
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "redis",
+    "sql",
+    "database"
+  ],
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:lattice.db.open",
+    "onCommand:lattice.db.newConnection",
+    "onCommand:lattice.db.importConnections",
+    "onCommand:lattice.db.clearConnections"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "lattice.db.open",
+        "title": "Open Database Tool Window",
+        "category": "Lattice Database",
+        "icon": "$(database)"
+      },
+      {
+        "command": "lattice.db.newConnection",
+        "title": "New Connection",
+        "category": "Lattice Database",
+        "icon": "$(add)"
+      },
+      {
+        "command": "lattice.db.refresh",
+        "title": "Refresh Connections",
+        "category": "Lattice Database",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "lattice.db.importConnections",
+        "title": "Import Connections from Another Client",
+        "category": "Lattice Database",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "lattice.db.clearConnections",
+        "title": "Remove All Saved Connections",
+        "category": "Lattice Database",
+        "icon": "$(clear-all)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "lattice.db.open",
+        "key": "ctrl+alt+d",
+        "mac": "cmd+alt+d"
+      }
+    ],
+    "configuration": {
+      "title": "Lattice Database",
+      "properties": {
+        "lattice.db.maxRows": {
+          "type": "number",
+          "default": 500,
+          "minimum": 10,
+          "maximum": 10000,
+          "description": "Rows fetched per result page."
+        },
+        "lattice.db.confirmWrites": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask for confirmation before submitting row changes or destructive SQL."
+        },
+        "lattice.db.connectTimeoutMs": {
+          "type": "number",
+          "default": 10000,
+          "minimum": 1000,
+          "description": "Connection timeout in milliseconds."
+        },
+        "lattice.db.historyLimit": {
+          "type": "number",
+          "default": 200,
+          "minimum": 20,
+          "description": "Number of queries kept in local history."
+        },
+        "lattice.db.ui.density": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "comfortable",
+            "roomy"
+          ],
+          "enumDescriptions": [
+            "Tight rows for small screens.",
+            "Balanced rows that match the editor.",
+            "Airy rows for large displays."
+          ],
+          "default": "comfortable",
+          "description": "Row height and spacing across the tool window."
+        },
+        "lattice.db.ui.typeScale": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.85,
+          "maximum": 1.4,
+          "description": "Multiplies every text size. 1 keeps the editor's base size."
+        },
+        "lattice.db.ui.radius": {
+          "type": "number",
+          "default": 6,
+          "minimum": 0,
+          "maximum": 12,
+          "description": "Corner radius for buttons, inputs, menus and cards, in pixels."
+        },
+        "lattice.db.ui.motion": {
+          "type": "boolean",
+          "default": true,
+          "description": "Animate hover and selection transitions."
+        },
+        "lattice.db.ui.fontFamily": {
+          "type": "string",
+          "default": "",
+          "description": "UI font family. Leave empty to inherit the editor's UI font from the theme."
+        },
+        "lattice.db.ui.accent": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Custom accent colour as `#rgb` or `#rrggbb`. Empty inherits the editor theme's focus colour."
+        },
+        "lattice.db.ui.zebra": {
+          "type": "boolean",
+          "default": false,
+          "description": "Stripe alternating rows in result and table grids."
+        },
+        "lattice.db.ui.monoValues": {
+          "type": "boolean",
+          "default": true,
+          "description": "Render table values in the editor font instead of the UI font."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node ../../tools/build-host.mjs src/extension.ts dist/extension.js && vite build",
+    "package": "node ../../tools/package-extension.mjs ."
+  },
+  "dependencies": {
+    "@codemirror/lang-sql": "^6.10.0",
+    "@lattice/protocol": "*",
+    "@lattice/ui": "*",
+    "pg": "^8.23.1",
+    "pg-cursor": "^2.22.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "redis": "^6.4.0",
+    "sql-formatter": "^15.10.1",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
+  },
+  "galleryBanner": {
+    "color": "#0d1117",
+    "theme": "dark"
+  }
+}

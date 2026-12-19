@@ -1,0 +1,20 @@
+// Packages one extension, naming the VSIX after its own manifest version so a
+// version bump never leaves a stale filename in the scripts.
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+const root = resolve(import.meta.dirname, '..');
+const dir = resolve(process.cwd(), process.argv[2] ?? '.');
+const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+const outDir = join(root, 'dist');
+mkdirSync(outDir, { recursive: true });
+const out = join(outDir, `${manifest.name}-${manifest.version}.vsix`);
+const args = ['--no-install', 'vsce', 'package', '--no-dependencies', '-o', out];
+const options = { cwd: dir, stdio: 'inherit' };
+
+if (process.platform === 'win32') {
+  execFileSync('cmd.exe', ['/c', 'npx', ...args], options);
+} else {
+  execFileSync('npx', args, options);
+}

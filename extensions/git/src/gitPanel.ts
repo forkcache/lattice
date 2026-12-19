@@ -1,0 +1,758 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import type {
+  GitActionResult,
+  GitAutoFetchConfig,
+  GitAutoFetchMode,
+  GitAutoFetchStatus,
+  GitAutoFetchTags,
+  GitCommitParams,
+  GitConfig,
+  GitDiscardParams,
+  GitDropParams,
+  GitFileDiffParams,
+  GitFixupParams,
+  GitHunkSelection,
+  GitInitPayload,
+  GitInteractiveRebaseParams,
+  GitLineSelection,
+  GitLogParams,
+  GitMergeParams,
+  GitOpenFileParams,
+  GitOpenViewPayload,
+  GitPatchParams,
+  GitPathParam,
+  GitPullParams,
+  GitPushParams,
+  GitRebasePlanParams,
+  GitRebaseParams,
+  GitRepoState,
+  GitResetParams,
+  GitSaveFileParams,
+  GitSquashParams,
+  GitStashParams,
+  GitTagParams,
+  ToHost,
+  ToWebview,
+  UiConfig,
+} from '@lattice/protocol';
+import {
+  AUTO_FETCH_MAX_INTERVAL,
+  AUTO_FETCH_MIN_INTERVAL,
+  DEFAULT_AUTO_FETCH_CONFIG,
+  GIT_METHODS,
+  normalizeAutoFetchConfig,
+  normalizeUiConfig,
+} from '@lattice/protocol';
+import { GitError, GitService } from './gitService';
+import { readEditorTheme } from './theme';
+import { getWebviewHtml } from './webviewAssets';
+
+type ViewPayload = GitOpenViewPayload | undefined;
+
+export interface GitPanelHooks {
+  autoFetchStatus?: () => GitAutoFetchStatus;
+  onRemoteActivity?: () => void;
+}
+
+export class GitPanel {
+  static current: GitPanel | undefined;
+
+  private readonly panel: vscode.WebviewPanel;
+  private readonly revisionProvider: vscode.Disposable;
+  private disposed = false;
+  private pending = 0;
+
+  static show(
+    context: vscode.ExtensionContext,
+    service: GitService,
+    onRefresh: () => void,
+    initialView?: ViewPayload,
+    hooks: GitPanelHooks = {},
+  ): GitPanel {
+    if (GitPanel.current) {
+      GitPanel.current.panel.reveal(vscode.ViewColumn.Active);
+      if (initialView) GitPanel.current.postEvent('git/openView', initialView);
+      GitPanel.current.panel.webview.postMessage({
+        kind: 'event',
+        event: 'git/focus',
+      } satisfies ToWebview);
+      return GitPanel.current;
+    }
+    GitPanel.current = new GitPanel(context, service, onRefresh, initialView, hooks);
+    return GitPanel.current;
+  }
+
+  /** True while a webview request is being handled, so auto fetch can wait. */
+  get busy(): boolean {
+    return this.pending > 0;
+  }
+
+  private constructor(
+    private readonly context: vscode.ExtensionContext,
+    private service: GitService,
+    private readonly onRefresh: () => void,
+    private initialView?: ViewPayload,
+    private readonly hooks: GitPanelHooks = {},
+  ) {
+    this.panel = vscode.window.createWebviewPanel('lattice.git', 'Lattice Git', vscode.ViewColumn.Active, {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      enableFindWidget: false,
+      localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'dist', 'webview')],
+    });
+    this.panel.iconPath = vscode.Uri.joinPath(context.extensionUri, 'media', 'icon.png');
+    this.panel.webview.html = getWebviewHtml(this.panel.webview, context.extensionUri, 'Lattice Git');
+    // A commit's file opens as a read-only document, so the editor can colour
+    // and search it; the scheme carries the revision and the path.
+    this.revisionProvider = vscode.workspace.registerTextDocumentContentProvider(REVISION_SCHEME, {
+      provideTextDocumentContent: async (uri) => {
+        const params = new URLSearchParams(uri.query);
+        const sha = params.get('sha') ?? '';
+        const path = params.get('path') ?? '';
+        return (await this.service.fileAtRevision(sha, path)) ?? '';
+      },
+    });
+    this.panel.onDidDispose(() => {
+      this.disposed = true;
+      this.revisionProvider.dispose();
+      GitPanel.current = undefined;
+    });
+    this.panel.webview.onDidReceiveMessage((message: ToHost) => void this.onMessage(message));
+  }
+
+  reveal(): void {
+    this.panel.reveal(vscode.ViewColumn.Active);
+  }
+
+  /** Point the open tool window at the repository that is now in the workspace. */
+  setService(service: GitService): void {
+    if (this.service.root === service.root) return;
+    this.service = service;
+    this.postConfig();
+    void this.sendState();
+  }
+
+  dispose(): void {
+    this.panel.dispose();
+  }
+
+  /** Re-send the theme after the user picks another one. */
+  async refreshTheme(): Promise<void> {
+    const theme = await readEditorTheme();
+    if (theme) this.postEvent('git/theme', theme);
+  }
+
+  postEvent(event: string, payload?: unknown): void {
+    if (this.disposed) return;
+    void this.panel.webview.postMessage({ kind: 'event', event, payload } satisfies ToWebview);
+  }
+
+  async sendState(state?: GitRepoState): Promise<void> {
+    if (this.disposed) return;
+    try {
+      const value = state ?? (await this.service.getState());
+      this.postEvent('git/state', value);
+    } catch (error) {
+      this.postError(error);
+    }
+  }
+
+  postConfig(): void {
+    this.postEvent('git/config', readConfig(this.scope()));
+  }
+
+  /** Settings are read and written for the repository root, so workspace-folder values apply. */
+  private scope(): vscode.Uri {
+    return vscode.Uri.file(this.service.root);
+  }
+
+  private async onMessage(message: ToHost): Promise<void> {
+    if (message.kind === 'ready') {
+      const payload: GitInitPayload = {
+        state: await safe(() => this.service.getState()),
+        config: readConfig(this.scope()),
+        version: this.context.extension.packageJSON.version,
+        view: this.initialView,
+        theme: await readEditorTheme(),
+        autoFetch: this.hooks.autoFetchStatus?.(),
+      };
+      this.initialView = undefined;
+      this.postEvent('git/init', payload);
+      return;
+    }
+    if (message.kind !== 'request') return;
+    this.pending += 1;
+    try {
+      const result = await this.dispatch(message.method, message.params);
+      if (isRemoteSync(message.method) && isOkResult(result)) {
+        this.hooks.onRemoteActivity?.();
+      }
+      this.post({ kind: 'response', id: message.id, result });
+      if (isMutation(message.method)) {
+        await this.sendState();
+        this.onRefresh();
+      }
+    } catch (error) {
+      this.post({
+        kind: 'response',
+        id: message.id,
+        error: {
+          message: error instanceof Error ? error.message : String(error),
+          detail: error instanceof GitError ? error.stderr : undefined,
+        },
+      });
+    } finally {
+      this.pending = Math.max(0, this.pending - 1);
+    }
+  }
+
+  private post(message: ToWebview): void {
+    if (!this.disposed) void this.panel.webview.postMessage(message);
+  }
+
+  private postError(error: unknown): void {
+    this.postEvent('git/toast', {
+      kind: 'error',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  private async dispatch(method: string, params: unknown): Promise<unknown> {
+    const p = (params ?? {}) as Record<string, unknown>;
+    switch (method) {
+      case GIT_METHODS.init: {
+        return {
+          state: await safe(() => this.service.getState()),
+          config: readConfig(this.scope()),
+          version: this.context.extension.packageJSON.version,
+          theme: await readEditorTheme(),
+          autoFetch: this.hooks.autoFetchStatus?.(),
+        } satisfies Omit<GitInitPayload, 'view'>;
+      }
+      case GIT_METHODS.state:
+        return this.service.getState();
+      case GIT_METHODS.log:
+        return this.service.getLog(p as unknown as GitLogParams);
+      case GIT_METHODS.reflog:
+        return this.service.getReflog(Number(p.limit ?? 200));
+      case GIT_METHODS.commitFiles:
+        return this.service.getCommitFiles(p as unknown as Parameters<GitService['getCommitFiles']>[0]);
+      case GIT_METHODS.commitDiff:
+        return this.service.getCommitDiff(String(p.sha), p.parent ? String(p.parent) : undefined);
+      case GIT_METHODS.fileDiff:
+        return this.service.getFileDiff(p as unknown as GitFileDiffParams);
+      case GIT_METHODS.stage:
+        return this.service.stage((p.paths ?? []) as GitPathParam[]);
+      case GIT_METHODS.unstage:
+        return this.service.unstage((p.paths ?? []) as GitPathParam[]);
+      case GIT_METHODS.discard:
+        return this.service.discard(p as unknown as GitDiscardParams);
+      case GIT_METHODS.stageHunks:
+        return this.service.stageHunks(p as unknown as GitHunkSelection);
+      case GIT_METHODS.unstageHunks:
+        return this.service.unstageHunks(p as unknown as GitHunkSelection);
+      case GIT_METHODS.stageLines:
+        return this.service.stageLines(p as unknown as GitLineSelection);
+      case GIT_METHODS.unstageLines:
+        return this.service.unstageLines(p as unknown as GitLineSelection);
+      case GIT_METHODS.discardHunks:
+        return this.service.discardHunks(p as unknown as GitHunkSelection);
+      case GIT_METHODS.commit:
+        return this.service.commit(p as unknown as GitCommitParams);
+      case GIT_METHODS.fetch:
+        return this.service.fetch(p.remote ? { remote: String(p.remote) } : {});
+      case GIT_METHODS.pull:
+        return this.service.pull(p as unknown as GitPullParams);
+      case GIT_METHODS.push: {
+        const push = p as unknown as GitPushParams;
+        if (push.forceWithLease) {
+          const confirmed = await this.confirm(
+            'Force push this branch?',
+            'This rewrites the remote branch and can discard other people commits.',
+            'git push --force-with-lease',
+            'Force Push',
+          );
+          if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        }
+        return this.service.push(push);
+      }
+      case GIT_METHODS.checkout:
+        return this.service.checkout(p as unknown as { ref: string; newBranch?: string });
+      case GIT_METHODS.createBranch:
+        return this.service.createBranch(
+          p as unknown as { name: string; startPoint?: string; checkout?: boolean },
+        );
+      case GIT_METHODS.deleteBranch: {
+        const target = p as unknown as {
+          name: string;
+          force?: boolean;
+          remote?: string;
+          remoteBranch?: string;
+        };
+        const confirmed = await this.confirm(
+          `Delete branch “${target.name}”?`,
+          target.remote ? 'The remote branch will be deleted.' : 'The local branch will be deleted.',
+          target.remote
+            ? `git push ${target.remote} --delete ${target.remoteBranch ?? target.name}`
+            : `git branch ${target.force ? '-D' : '-d'} ${target.name}`,
+          'Delete',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.deleteBranch(target);
+      }
+      case GIT_METHODS.renameBranch:
+        return this.service.renameBranch(p as unknown as { from: string; to: string });
+      case GIT_METHODS.merge:
+        return this.service.merge(p as unknown as GitMergeParams);
+      case GIT_METHODS.rebase:
+        return this.service.rebase(p as unknown as GitRebaseParams);
+      case GIT_METHODS.abortOperation:
+        return this.service.abortOperation();
+      case GIT_METHODS.cherryPick:
+        return this.service.cherryPick(String(p.sha));
+      case GIT_METHODS.cherryPickMany:
+        return this.service.cherryPickMany((p.shas ?? []) as string[]);
+      case GIT_METHODS.revertCommit:
+        return this.service.revertCommit(String(p.sha));
+      case GIT_METHODS.revertMany:
+        return this.service.revertMany((p.shas ?? []) as string[]);
+      case GIT_METHODS.cherryPickFile:
+        return this.service.cherryPickFile(p as unknown as Parameters<GitService['cherryPickFile']>[0]);
+      case GIT_METHODS.revertFile: {
+        const target = p as unknown as Parameters<GitService['revertFile']>[0];
+        const confirmed = await this.confirm(
+          `Revert changes to ${target.path}?`,
+          'The changes made by this commit will be reversed in the working tree.',
+          `git apply --reverse (${target.path})`,
+          'Revert',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.revertFile(target);
+      }
+      case GIT_METHODS.rewordCommit:
+        return this.service.rewordCommit(String(p.sha), String(p.message));
+      case GIT_METHODS.fixupCommit: {
+        const fixup = p as unknown as GitFixupParams;
+        const confirmed = await this.confirm(
+          `Fixup ${short(fixup.sha)} into ${short(fixup.target)}?`,
+          'The selected commit is squashed into the target commit; newer local commits are replayed.',
+          `git rebase -i ${fixup.target}^`,
+          'Fixup',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.fixupCommit(fixup);
+      }
+      case GIT_METHODS.squashCommits: {
+        const squash = p as unknown as GitSquashParams;
+        const confirmed = await this.confirm(
+          `Squash ${squash.shas.length} commits?`,
+          'The selected commits are combined into one local commit.',
+          'git rebase -i (squash)',
+          'Squash',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.squashCommits(squash);
+      }
+      case GIT_METHODS.dropCommits: {
+        const drop = p as unknown as GitDropParams;
+        const confirmed = await this.confirm(
+          `Drop ${drop.shas.length} ${drop.shas.length === 1 ? 'commit' : 'commits'}?`,
+          'The selected commits are removed from the local branch. Saved changes in them are lost.',
+          'git rebase -i (drop)',
+          'Drop',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.dropCommits(drop);
+      }
+      case GIT_METHODS.rebasePlan:
+        return this.service.rebasePlan(p as unknown as GitRebasePlanParams);
+      case GIT_METHODS.interactiveRebase: {
+        const rebase = p as unknown as GitInteractiveRebaseParams;
+        const confirmed = await this.confirm(
+          'Rewrite local history?',
+          'The selected commits are replayed with your chosen actions.',
+          'git rebase -i',
+          'Start Rebase',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.interactiveRebase(rebase);
+      }
+      case GIT_METHODS.continueOperation:
+        return this.service.continueOperation();
+      case GIT_METHODS.skipOperation:
+        return this.service.skipOperation();
+      case GIT_METHODS.reset: {
+        const reset = p as unknown as GitResetParams;
+        const confirmed = await this.confirm(
+          `Reset ${reset.mode} to ${short(reset.sha)}?`,
+          reset.mode === 'hard'
+            ? 'Hard reset discards staged and working tree changes. This cannot be undone.'
+            : 'The current branch will be moved to the selected commit.',
+          `git reset --${reset.mode} ${reset.sha}`,
+          'Reset',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.reset(reset);
+      }
+      case GIT_METHODS.createTag:
+        return this.service.createTag(p as unknown as GitTagParams);
+      case GIT_METHODS.deleteTag: {
+        const confirmed = await this.confirm(
+          `Delete tag “${String(p.name)}”?`,
+          'The tag will be removed from this repository.',
+          `git tag -d ${String(p.name)}`,
+          'Delete',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.deleteTag(String(p.name));
+      }
+      case GIT_METHODS.stash: {
+        const stash = p as unknown as GitStashParams;
+        if (stash.action === 'drop') {
+          const confirmed = await this.confirm(
+            'Drop this stash?',
+            'The stashed changes will be permanently discarded.',
+            `git stash drop stash@{${stash.index ?? 0}}`,
+            'Drop',
+          );
+          if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        }
+        return this.service.stash(stash);
+      }
+      case GIT_METHODS.blame:
+        return this.service.blame(String(p.path));
+      case GIT_METHODS.fileHistory:
+        return this.service.fileHistory(String(p.path), Number(p.limit ?? 100));
+      case GIT_METHODS.remotes:
+        return (await this.service.getState()).remotes;
+      case GIT_METHODS.copy:
+        await vscode.env.clipboard.writeText(String(p.text ?? ''));
+        return { ok: true };
+      case GIT_METHODS.branchesContaining:
+        return this.service.branchesContaining(String(p.sha));
+      case GIT_METHODS.resolveRevision:
+        return this.service.resolveRevision(String(p.ref ?? ''));
+      case GIT_METHODS.openFile: {
+        const params = p as unknown as GitOpenFileParams;
+        const root = path.resolve(this.service.root);
+        const resolved = path.resolve(root, params.path);
+        if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+          return { ok: false, message: 'Invalid file path.' };
+        }
+        if (params.revision && params.sha) {
+          await openRevision(params.sha, params.path);
+          return { ok: true };
+        }
+        const target = vscode.Uri.file(resolved);
+        if (fs.existsSync(target.fsPath)) {
+          // Go through the editor's own open command so the file opens exactly as
+          // it does from the Explorer or Quick Open: editor associations, binary
+          // viewers, breadcrumbs and a regular (non-preview) tab included.
+          await vscode.commands.executeCommand('vscode.open', target, { preview: false });
+          return { ok: true };
+        }
+        if (params.sha) {
+          void vscode.window.showInformationMessage(
+            `Lattice Git: ${params.path} is not in the working tree; opened the version at ${short(params.sha)}.`,
+          );
+          await openRevision(params.sha, params.path);
+          return { ok: true };
+        }
+        void vscode.window.showWarningMessage(`Lattice Git: ${params.path} is not in the working tree.`);
+        return { ok: true };
+      }
+      case GIT_METHODS.createPatch:
+        return this.service.createPatch(p as unknown as GitPatchParams);
+      case GIT_METHODS.applyPatch: {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectMany: false,
+          openLabel: 'Apply Patch',
+          filters: { Patch: ['patch', 'diff'] },
+        });
+        if (!picked || !picked[0]) return { ok: false, cancelled: true, message: 'Cancelled.' };
+        try {
+          const content = await fs.promises.readFile(picked[0].fsPath, 'utf8');
+          return await this.service.applyPatch(content);
+        } catch (error) {
+          return {
+            ok: false,
+            message: error instanceof Error ? error.message : String(error),
+          } satisfies GitActionResult;
+        }
+      }
+      case GIT_METHODS.saveFile: {
+        const params = p as unknown as GitSaveFileParams;
+        const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+        const defaultUri = folder ? vscode.Uri.joinPath(folder, params.suggestedName) : undefined;
+        const target = await vscode.window.showSaveDialog({ defaultUri, saveLabel: 'Save' });
+        if (!target) return { ok: false, cancelled: true };
+        await fs.promises.writeFile(target.fsPath, params.content, 'utf8');
+        return { ok: true, path: target.fsPath };
+      }
+      case GIT_METHODS.pickFolder: {
+        const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          defaultUri: folder,
+          openLabel: String(p.title ?? 'Select Folder'),
+        });
+        return picked?.[0]?.fsPath ?? null;
+      }
+      case GIT_METHODS.compare:
+        return this.service.compare(p as unknown as Parameters<GitService['compare']>[0]);
+      case GIT_METHODS.worktreeList:
+        return this.service.worktrees();
+      case GIT_METHODS.worktreeAdd:
+        return this.service.addWorktree(p as unknown as Parameters<GitService['addWorktree']>[0]);
+      case GIT_METHODS.worktreeRemove: {
+        const target = p as unknown as Parameters<GitService['removeWorktree']>[0];
+        const confirmed = await this.confirm(
+          'Remove this worktree?',
+          target.path,
+          `git worktree remove ${target.path}`,
+          'Remove',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.removeWorktree(target);
+      }
+      case GIT_METHODS.consoleLog:
+        return this.service.getConsoleLog();
+      case GIT_METHODS.consoleRun:
+        return this.service.runConsole(String(p.command ?? ''));
+      case GIT_METHODS.consoleClear:
+        await this.service.clearConsole();
+        return { ok: true };
+      case GIT_METHODS.resolveConflict:
+        return this.service.resolveConflict(p as unknown as Parameters<GitService['resolveConflict']>[0]);
+      case GIT_METHODS.discardMany: {
+        const target = p as unknown as Parameters<GitService['discardMany']>[0];
+        const confirmed = await this.confirm(
+          `Discard changes in ${target.entries.length} ${target.entries.length === 1 ? 'file' : 'files'}?`,
+          'The changes will be permanently discarded from the working tree.',
+          'git restore (selected files)',
+          'Discard',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.discardMany(target);
+      }
+      case GIT_METHODS.discardLines: {
+        const confirmed = await this.confirm(
+          'Discard the selected lines?',
+          'The selected changes will be removed from the working tree.',
+          'git apply --reverse (selected lines)',
+          'Discard',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.discardLines(p as unknown as GitLineSelection);
+      }
+      case GIT_METHODS.deleteBranches: {
+        const target = p as unknown as Parameters<GitService['deleteBranches']>[0];
+        const confirmed = await this.confirm(
+          `Delete ${target.names.length} ${target.names.length === 1 ? 'branch' : 'branches'}?`,
+          target.names.join(', '),
+          `git branch ${target.force ? '-D' : '-d'} ${target.names.join(' ')}`,
+          'Delete',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        return this.service.deleteBranches(target);
+      }
+      case GIT_METHODS.addRemote:
+        return this.service.addRemote(p as unknown as Parameters<GitService['addRemote']>[0]);
+      case GIT_METHODS.input:
+        return (
+          (await vscode.window.showInputBox({
+            prompt: String(p.prompt ?? ''),
+            value: p.value === undefined ? undefined : String(p.value),
+            placeHolder: p.placeHolder === undefined ? undefined : String(p.placeHolder),
+            ignoreFocusOut: true,
+          })) ?? null
+        );
+      case GIT_METHODS.confirm:
+        return this.confirm(
+          String(p.title ?? 'Confirm'),
+          p.detail ? String(p.detail) : undefined,
+          p.command ? String(p.command) : undefined,
+          String(p.confirmLabel ?? 'Confirm'),
+        );
+      case GIT_METHODS.resolveTheme:
+        return readEditorTheme(p.background === undefined ? undefined : String(p.background));
+      case GIT_METHODS.updateConfig:
+        await updateSetting(String(p.key ?? ''), p.value, this.scope());
+        this.postConfig();
+        return { ok: true };
+      case GIT_METHODS.openSettings:
+        await vscode.commands.executeCommand(
+          'workbench.action.openSettings',
+          String(p.query ?? 'lattice.git'),
+        );
+        return { ok: true };
+      default:
+        throw new Error(`Unknown method: ${method}`);
+    }
+  }
+
+  private async confirm(
+    title: string,
+    detail: string | undefined,
+    command: string | undefined,
+    confirmLabel: string,
+  ): Promise<boolean> {
+    if (!readConfig(this.scope()).confirmDestructive) return true;
+    const text = command ? `${detail ? `${detail}\n\n` : ''}${command}` : detail;
+    const choice = await vscode.window.showWarningMessage(title, { modal: true, detail: text }, confirmLabel);
+    return choice === confirmLabel;
+  }
+}
+
+const REVISION_SCHEME = 'lattice-git';
+
+/** Read-only document for one file as it looked at a commit. */
+export function revisionUri(sha: string, path: string): vscode.Uri {
+  return vscode.Uri.from({
+    scheme: REVISION_SCHEME,
+    path: `/${path}`,
+    query: new URLSearchParams({ sha, path }).toString(),
+  });
+}
+
+const NON_MUTATION_METHODS = new Set<string>([
+  GIT_METHODS.init,
+  GIT_METHODS.state,
+  GIT_METHODS.log,
+  GIT_METHODS.reflog,
+  GIT_METHODS.commitFiles,
+  GIT_METHODS.commitDiff,
+  GIT_METHODS.fileDiff,
+  GIT_METHODS.blame,
+  GIT_METHODS.fileHistory,
+  GIT_METHODS.remotes,
+  GIT_METHODS.openFile,
+  GIT_METHODS.branchesContaining,
+  GIT_METHODS.resolveRevision,
+  GIT_METHODS.rebasePlan,
+  GIT_METHODS.createPatch,
+  GIT_METHODS.saveFile,
+  GIT_METHODS.pickFolder,
+  GIT_METHODS.compare,
+  GIT_METHODS.worktreeList,
+  GIT_METHODS.consoleLog,
+  GIT_METHODS.consoleClear,
+  GIT_METHODS.resolveTheme,
+  GIT_METHODS.copy,
+  GIT_METHODS.input,
+  GIT_METHODS.confirm,
+  GIT_METHODS.updateConfig,
+  GIT_METHODS.openSettings,
+]);
+
+function isMutation(method: string): boolean {
+  return !NON_MUTATION_METHODS.has(method);
+}
+
+function isRemoteSync(method: string): boolean {
+  return method === GIT_METHODS.fetch || method === GIT_METHODS.pull;
+}
+
+function isOkResult(result: unknown): boolean {
+  return typeof result === 'object' && result !== null && (result as { ok?: unknown }).ok === true;
+}
+
+async function openRevision(sha: string, path: string): Promise<void> {
+  const uri = revisionUri(sha, path);
+  const document = await vscode.workspace.openTextDocument(uri);
+  await vscode.window.showTextDocument(document, { preview: false });
+}
+
+export function readConfig(scope?: vscode.Uri): GitConfig {
+  const config = vscode.workspace.getConfiguration('lattice.git', scope);
+  return {
+    logLimit: config.get<number>('logLimit', 2000),
+    pullMode: config.get<'merge' | 'rebase' | 'ff-only'>('pullMode', 'merge'),
+    confirmDestructive: config.get<boolean>('confirmDestructive', true),
+    runHooks: config.get<boolean>('runHooks', true),
+    autoFetch: readAutoFetchConfigFrom(config),
+    ui: readUiConfig(config),
+  };
+}
+
+export function readAutoFetchConfig(scope?: vscode.Uri): GitAutoFetchConfig {
+  return readAutoFetchConfigFrom(vscode.workspace.getConfiguration('lattice.git', scope));
+}
+
+function readAutoFetchConfigFrom(config: vscode.WorkspaceConfiguration): GitAutoFetchConfig {
+  return normalizeAutoFetchConfig({
+    mode: config.get<GitAutoFetchMode>('autoFetch', DEFAULT_AUTO_FETCH_CONFIG.mode),
+    interval: config.get<number>('autoFetchInterval', DEFAULT_AUTO_FETCH_CONFIG.interval),
+    prune: config.get<boolean>('autoFetchPrune', DEFAULT_AUTO_FETCH_CONFIG.prune),
+    tags: config.get<GitAutoFetchTags>('autoFetchTags', DEFAULT_AUTO_FETCH_CONFIG.tags),
+  });
+}
+
+const EDITABLE_SETTINGS = new Set(['autoFetch', 'autoFetchInterval', 'autoFetchPrune', 'autoFetchTags']);
+
+function normalizeSettingValue(key: string, value: unknown): unknown {
+  switch (key) {
+    case 'autoFetch':
+      if (value === 'off' || value === 'default' || value === 'all') return value;
+      break;
+    case 'autoFetchInterval': {
+      const seconds = Number(value);
+      if (Number.isFinite(seconds)) {
+        return Math.max(AUTO_FETCH_MIN_INTERVAL, Math.min(AUTO_FETCH_MAX_INTERVAL, Math.round(seconds)));
+      }
+      break;
+    }
+    case 'autoFetchPrune':
+      if (typeof value === 'boolean') return value;
+      break;
+    case 'autoFetchTags':
+      if (value === 'auto' || value === 'all' || value === 'none') return value;
+      break;
+  }
+  throw new Error(`Invalid value for lattice.git.${key}.`);
+}
+
+async function updateSetting(key: string, value: unknown, scope?: vscode.Uri): Promise<void> {
+  if (!EDITABLE_SETTINGS.has(key)) throw new Error(`Unknown setting: ${key}`);
+  const config = vscode.workspace.getConfiguration('lattice.git', scope);
+  const info = config.inspect(key);
+  // Write where the setting is already overridden, so the new value takes effect;
+  // otherwise keep it with the user's global settings.
+  const target =
+    info?.workspaceFolderValue !== undefined
+      ? vscode.ConfigurationTarget.WorkspaceFolder
+      : info?.workspaceValue !== undefined
+        ? vscode.ConfigurationTarget.Workspace
+        : vscode.ConfigurationTarget.Global;
+  await config.update(key, normalizeSettingValue(key, value), target);
+}
+
+function readUiConfig(config: vscode.WorkspaceConfiguration): UiConfig {
+  return normalizeUiConfig({
+    density: config.get<UiConfig['density']>('ui.density', 'comfortable'),
+    typeScale: config.get<number>('ui.typeScale', 1),
+    radius: config.get<number>('ui.radius', 6),
+    motion: config.get<boolean>('ui.motion', true),
+    zebra: config.get<boolean>('ui.zebra', false),
+    monoValues: config.get<boolean>('ui.monoValues', true),
+    relativeDates: config.get<boolean>('ui.relativeDates', true),
+    fontFamily: config.get<string>('ui.fontFamily', ''),
+    accent: config.get<string>('ui.accent', ''),
+  });
+}
+
+function short(sha: string): string {
+  return sha.slice(0, 7);
+}
+
+async function safe<T>(fn: () => Promise<T>): Promise<T | null> {
+  try {
+    return await fn();
+  } catch {
+    return null;
+  }
+}

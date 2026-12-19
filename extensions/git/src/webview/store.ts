@@ -1,0 +1,1487 @@
+import { create } from 'zustand';
+import type {
+  FileDiff,
+  GitActionResult,
+  GitApplyPatchResult,
+  GitAutoFetchStatus,
+  GitBlameResult,
+  GitCommit,
+  GitCommitFile,
+  GitConsoleEntry,
+  GitContainingBranch,
+  GitConfig,
+  GitFileHistoryEntry,
+  GitInitPayload,
+  GitInteractiveRebaseParams,
+  GitLogResult,
+  GitOpenViewPayload,
+  GitPatchParams,
+  GitRebasePlan,
+  GitRebasePlanParams,
+  GitReflogEntry,
+  GitRepoState,
+  GitSaveFileResult,
+  GitStashEntry,
+  GitStatusEntry,
+  GitWorktree,
+} from '@lattice/protocol';
+import { GIT_METHODS, normalizeAutoFetchConfig, normalizeUiConfig } from '@lattice/protocol';
+import { bridge, errorDetail, type ToastItem } from '@lattice/ui/core';
+import { configureDates, fileName, shortSha } from './format';
+import { historySignature, repoSignature } from './stateSignature';
+
+export type GitTab =
+  | { id: 'log'; kind: 'log'; title: string; closable: false }
+  | { id: 'changes'; kind: 'changes'; title: string; closable: false }
+  | {
+      id: string;
+      kind: 'diff';
+      title: string;
+      closable: true;
+      path: string;
+      origPath?: string;
+      scope: 'worktree' | 'staged' | 'commit' | 'compare';
+      sha?: string;
+      parent?: string;
+      base?: string;
+      head?: string;
+      workingTree?: boolean;
+    }
+  | { id: string; kind: 'blame'; title: string; closable: true; path: string }
+  | { id: string; kind: 'history'; title: string; closable: true; path: string }
+  | { id: 'reflog'; kind: 'reflog'; title: string; closable: true }
+  | {
+      id: string;
+      kind: 'compare';
+      title: string;
+      closable: true;
+      base: string;
+      head?: string;
+      workingTree?: boolean;
+    }
+  | { id: 'console'; kind: 'console'; title: string; closable: true };
+
+export interface ChangesSelection {
+  entry: GitStatusEntry;
+  scope: 'worktree' | 'staged';
+}
+
+export interface GitLogFilter {
+  all: boolean;
+  branch: string | null;
+  unpushed: boolean;
+  author: string;
+  since: string;
+  until: string;
+  path: string;
+  firstParent: boolean;
+  noMerges: boolean;
+  sort: 'topo' | 'date';
+}
+
+interface GitUiState {
+  initialized: boolean;
+  repo: GitRepoState | null;
+  config: GitConfig;
+  autoFetchStatus: GitAutoFetchStatus;
+  version: string;
+  log: GitCommit[];
+  logLoading: boolean;
+  hasMore: boolean;
+  logLimit: number;
+  logFilter: GitLogFilter;
+  selectedSha: string | null;
+  selectedParent: string | null;
+  commitFiles: GitCommitFile[];
+  /** Branches containing the selected commit, keyed by sha. */
+  containing: Record<string, GitContainingBranch[]>;
+  preview: { path: string; origPath?: string; sha: string; parent?: string } | null;
+  previewDiff: FileDiff | null;
+  previewLoading: boolean;
+  previewError: string | null;
+  commitFilesLoading: boolean;
+  tabs: GitTab[];
+  activeTab: string;
+  diff: FileDiff | null;
+  diffLoading: boolean;
+  diffError: string | null;
+  selectedHunks: string[];
+  changesSelection: ChangesSelection | null;
+  changesDiff: FileDiff | null;
+  changesLoading: boolean;
+  changesSelectedHunks: string[];
+  blame: GitBlameResult | null;
+  blameLoading: boolean;
+  history: GitFileHistoryEntry[] | null;
+  historyLoading: boolean;
+  reflog: GitReflogEntry[] | null;
+  reflogLoading: boolean;
+  stashEntries: GitStashEntry[];
+  worktrees: GitWorktree[];
+  consoleEntries: GitConsoleEntry[];
+  consoleLoading: boolean;
+  busy: string | null;
+  message: string;
+  amend: boolean;
+  signoff: boolean;
+  author: string;
+  runHooks: boolean;
+  toasts: ToastItem[];
+
+  init(payload: GitInitPayload): void;
+  applyConfig(config: GitConfig): void;
+  applyAutoFetchStatus(status: GitAutoFetchStatus): void;
+  updateConfig(key: string, value: unknown): Promise<void>;
+  openSettings(query: string): Promise<void>;
+  applyState(state: GitRepoState): void;
+  loadLog(patch?: Partial<GitLogFilter>): Promise<void>;
+  loadMore(): Promise<void>;
+  selectCommit(sha: string, parent?: string): Promise<void>;
+  clearCommit(): void;
+  loadContaining(sha: string): Promise<void>;
+  previewCommitFile(params: { path: string; origPath?: string; sha: string; parent?: string }): Promise<void>;
+  closePreview(): void;
+  openDiffTab(params: {
+    path: string;
+    origPath?: string;
+    scope: 'worktree' | 'staged' | 'commit' | 'compare';
+    sha?: string;
+    parent?: string;
+    base?: string;
+    head?: string;
+    workingTree?: boolean;
+  }): Promise<void>;
+  activateTab(id: string): void;
+  closeTab(id: string): void;
+  openBlame(path: string): Promise<void>;
+  openHistory(path: string): Promise<void>;
+  openReflog(): Promise<void>;
+  openCompare(params: { base: string; head?: string; workingTree?: boolean }): void;
+  openConsole(): Promise<void>;
+  loadConsole(): Promise<void>;
+  runConsole(command: string): Promise<void>;
+  clearConsole(): Promise<void>;
+  reflogCheckout(entry: GitReflogEntry): Promise<void>;
+  loadStash(): Promise<void>;
+  loadWorktrees(): Promise<void>;
+  selectChangesFile(selection: ChangesSelection): Promise<void>;
+  clearChangesSelection(): void;
+  refreshAll(): Promise<void>;
+  handleOpenView(view: GitOpenViewPayload): Promise<void>;
+  goToRevision(input: string): Promise<void>;
+  setMessage(message: string): void;
+  setAmend(value: boolean): void;
+  setSignoff(value: boolean): void;
+  setAuthor(value: string): void;
+  setRunHooks(value: boolean): void;
+  toast(kind: ToastItem['kind'], message: string, detail?: string): void;
+  dismissToast(id: string): void;
+  setBusy(value: string | null): void;
+  setHunks(ids: string[]): void;
+  setChangesHunks(ids: string[]): void;
+  lineSelection: Record<string, number[]>;
+  toggleLine: (hunkId: string, index: number) => void;
+  clearLines: () => void;
+  applyLines: (mode: 'stage' | 'unstage', selection: 'changes' | 'tab') => Promise<void>;
+  discardLines: () => Promise<void>;
+
+  runAction(method: string, params: unknown, success?: string): Promise<GitActionResult>;
+  stage(entry: GitStatusEntry): Promise<void>;
+  unstage(entry: GitStatusEntry): Promise<void>;
+  stageEntries(entries: GitStatusEntry[]): Promise<void>;
+  unstageEntries(entries: GitStatusEntry[]): Promise<void>;
+  discard(entry: GitStatusEntry, scope?: 'all' | 'worktree'): Promise<void>;
+  discardEntries(items: Array<{ entry: GitStatusEntry; scope: 'worktree' | 'staged' }>): Promise<void>;
+  resolveConflict(path: string, side: 'ours' | 'theirs'): Promise<void>;
+  applyHunks(mode: 'stage' | 'unstage' | 'discard', selection: 'changes' | 'tab'): Promise<void>;
+  commit(push?: boolean): Promise<void>;
+  commitSelected(entries: GitStatusEntry[]): Promise<void>;
+  checkout(ref: string): Promise<void>;
+  checkoutRebase(ref: string): Promise<void>;
+  createBranch(startPoint?: string): Promise<void>;
+  deleteBranch(
+    name: string,
+    remote?: { remote: string; remoteBranch: string },
+    force?: boolean,
+  ): Promise<void>;
+  deleteBranches(names: string[], force?: boolean): Promise<void>;
+  renameBranch(from: string): Promise<void>;
+  merge(ref: string): Promise<void>;
+  rebase(ref: string): Promise<void>;
+  checkoutRevision(sha: string): Promise<void>;
+  cherryPick(sha: string): Promise<void>;
+  cherryPickMany(shas: string[]): Promise<void>;
+  cherryPickFile(sha: string, path: string, origPath?: string): Promise<void>;
+  revertCommit(sha: string): Promise<void>;
+  revertMany(shas: string[]): Promise<void>;
+  revertFile(sha: string, path: string, origPath?: string): Promise<void>;
+  rewordCommit(sha: string, currentMessage: string, body?: string): Promise<void>;
+  fixupCommit(sha: string, target: string): Promise<void>;
+  squashCommits(shas: string[], suggestedMessage: string): Promise<void>;
+  dropCommits(shas: string[]): Promise<void>;
+  rebasePlan(params: GitRebasePlanParams): Promise<GitRebasePlan | null>;
+  interactiveRebase(params: GitInteractiveRebaseParams): Promise<void>;
+  continueOperation(): Promise<void>;
+  skipOperation(): Promise<void>;
+  reset(sha: string, mode: 'soft' | 'mixed' | 'hard' | 'keep'): Promise<void>;
+  createTag(sha?: string): Promise<void>;
+  deleteTag(name: string): Promise<void>;
+  stashPush(includeUntracked?: boolean): Promise<void>;
+  stashAction(action: 'pop' | 'apply' | 'drop', index: number): Promise<void>;
+  addWorktree(branchName?: string): Promise<void>;
+  removeWorktree(path: string): Promise<void>;
+  createPatch(params: Pick<GitPatchParams, 'scope' | 'sha' | 'paths'>, mode: 'copy' | 'save'): Promise<void>;
+  applyPatch(): Promise<void>;
+  addRemote(): Promise<void>;
+  openInEditor(path: string, sha?: string, revision?: boolean): Promise<void>;
+  copy(text: string, message?: string): Promise<void>;
+  input(prompt: string, value?: string): Promise<string | null>;
+}
+
+const persisted = bridge.getState<{ message?: string }>() ?? {};
+
+/**
+ * The window opens on the active branch and only its unpushed commits;
+ * scrolling back through the branch history is one click away.
+ */
+const UNPUSHED_FILTER: GitLogFilter = {
+  all: false,
+  branch: null,
+  unpushed: true,
+  author: '',
+  since: '',
+  until: '',
+  path: '',
+  firstParent: false,
+  noMerges: false,
+  sort: 'topo',
+};
+
+const LOG_PAGE = 300;
+
+/** Monotonic request ids so a slow response never overwrites a newer one. */
+let logRequestSeq = 0;
+let changesRequestSeq = 0;
+let consoleRequestSeq = 0;
+let historyGeneration = 0;
+
+/** Oldest cards drop off once the stack is this long. */
+const MAX_TOASTS = 4;
+
+const EMPTY_AUTO_FETCH_STATUS: GitAutoFetchStatus = {
+  running: false,
+  lastAttemptAt: null,
+  lastSuccessAt: null,
+  lastError: null,
+  nextRunAt: null,
+};
+
+function normalizeConfig(input: Partial<GitConfig> | undefined): GitConfig {
+  return {
+    logLimit: input?.logLimit ?? 2000,
+    pullMode: input?.pullMode ?? 'merge',
+    confirmDestructive: input?.confirmDestructive ?? true,
+    runHooks: input?.runHooks ?? true,
+    autoFetch: normalizeAutoFetchConfig(input?.autoFetch),
+    ui: normalizeUiConfig(input?.ui),
+  };
+}
+
+export const useGit = create<GitUiState>((set, get) => ({
+  initialized: false,
+  repo: null,
+  config: normalizeConfig(undefined),
+  autoFetchStatus: EMPTY_AUTO_FETCH_STATUS,
+  version: '',
+  log: [],
+  logLoading: false,
+  hasMore: false,
+  logLimit: 2000,
+  logFilter: UNPUSHED_FILTER,
+  selectedSha: null,
+  selectedParent: null,
+  commitFiles: [],
+  containing: {},
+  commitFilesLoading: false,
+  preview: null,
+  previewDiff: null,
+  previewLoading: false,
+  previewError: null,
+  tabs: [
+    { id: 'log', kind: 'log', title: 'Commits', closable: false },
+    { id: 'changes', kind: 'changes', title: 'Changes', closable: false },
+  ],
+  activeTab: 'log',
+  diff: null,
+  diffLoading: false,
+  diffError: null,
+  selectedHunks: [],
+  changesSelection: null,
+  changesDiff: null,
+  changesLoading: false,
+  changesSelectedHunks: [],
+  lineSelection: {},
+  blame: null,
+  blameLoading: false,
+  history: null,
+  historyLoading: false,
+  reflog: null,
+  reflogLoading: false,
+  stashEntries: [],
+  worktrees: [],
+  consoleEntries: [],
+  consoleLoading: false,
+  busy: null,
+  message: persisted.message ?? '',
+  amend: false,
+  signoff: false,
+  author: '',
+  runHooks: true,
+  toasts: [],
+
+  init(payload) {
+    const config = normalizeConfig(payload.config);
+    const template = payload.state?.commitTemplate ?? '';
+    set({
+      initialized: true,
+      repo: payload.state,
+      config,
+      version: payload.version ?? '',
+      logLimit: Math.min(config.logLimit, LOG_PAGE),
+      logFilter: { ...UNPUSHED_FILTER },
+      runHooks: config.runHooks,
+      autoFetchStatus: payload.autoFetch ?? EMPTY_AUTO_FETCH_STATUS,
+      ...(!get().message && template ? { message: template } : {}),
+    });
+    configureDates(config.ui.relativeDates);
+    if (payload.state) {
+      if (payload.state.hasCommits) void get().loadLog();
+      void get().loadStash();
+      void get().loadWorktrees();
+    }
+    if (payload.view) void get().handleOpenView(payload.view);
+  },
+
+  applyConfig(input) {
+    const config = normalizeConfig(input);
+    const current = get();
+    set({
+      config,
+      // Keep whatever the user scrolled to; a settings change must not reset paging.
+      logLimit: Math.min(current.logLimit, Math.max(1, config.logLimit)),
+      // The per-session "Run hooks" checkbox wins unless the setting itself changed.
+      ...(current.config.runHooks !== config.runHooks ? { runHooks: config.runHooks } : {}),
+    });
+    configureDates(config.ui.relativeDates);
+  },
+
+  applyAutoFetchStatus(status) {
+    set({ autoFetchStatus: status });
+  },
+
+  async updateConfig(key, value) {
+    try {
+      await bridge.request(GIT_METHODS.updateConfig, { key, value });
+    } catch (error) {
+      get().toast('error', 'Could not update the setting.', errorDetail(error));
+    }
+  },
+
+  async openSettings(query) {
+    try {
+      await bridge.request(GIT_METHODS.openSettings, { query });
+    } catch (error) {
+      get().toast('error', 'Could not open Settings.', errorDetail(error));
+    }
+  },
+
+  applyState(state) {
+    const current = get().repo;
+    if (current && repoSignature(current) === repoSignature(state)) return;
+    const historyChanged = !current || historySignature(current) !== historySignature(state);
+    if (historyChanged) historyGeneration += 1;
+    set({ repo: state, ...(historyChanged ? { containing: {} } : {}) });
+    if (state.hasCommits && historyChanged) void get().loadLog();
+    const selectedSha = get().selectedSha;
+    if (historyChanged && selectedSha) void get().loadContaining(selectedSha);
+    if (!current || current.stashCount !== state.stashCount) void get().loadStash();
+    void get().loadWorktrees();
+  },
+
+  async loadLog(patch) {
+    const merged = { ...get().logFilter, ...patch };
+    if (patch?.all === true) merged.unpushed = false;
+    if (patch?.unpushed === true) merged.all = false;
+    let filter = resolveLogFilter(merged, get().repo);
+    const requestId = ++logRequestSeq;
+    set({ logFilter: filter, logLoading: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = await bridge.request<GitLogResult>(GIT_METHODS.log, {
+          limit: get().logLimit,
+          all: filter.all,
+          unpushed: filter.unpushed,
+          branch: filter.branch ?? undefined,
+          path: filter.path.trim() || undefined,
+          author: filter.author.trim() || undefined,
+          since: filter.since.trim() || undefined,
+          until: filter.until.trim() || undefined,
+          firstParent: filter.firstParent || undefined,
+          noMerges: filter.noMerges || undefined,
+          sort: filter.sort,
+        });
+        if (requestId !== logRequestSeq) return;
+        const maxLimit = Math.max(1, get().config.logLimit);
+        set({
+          log: result.commits,
+          hasMore: result.hasMore && get().logLimit < maxLimit,
+          logLoading: false,
+        });
+        const selected = get().selectedSha;
+        if (selected && result.commits.some((commit) => commit.sha === selected)) {
+          // Keep the open commit details and preview untouched on a refresh.
+        } else if (selected) {
+          set({
+            selectedSha: null,
+            selectedParent: null,
+            commitFiles: [],
+            preview: null,
+            previewDiff: null,
+            previewError: null,
+          });
+        } else if (result.commits.length > 0) {
+          // Show the newest commit's details instead of an empty pane on first load.
+          void get().selectCommit(result.commits[0]!.sha);
+        }
+        return;
+      } catch (error) {
+        if (requestId !== logRequestSeq) return;
+        // The branch can disappear between a state refresh and this request
+        // (delete, rename or a pruned remote branch). Drop the stale filter and
+        // load the current branch instead of surfacing a raw git error.
+        if (attempt === 0 && filter.branch && isMissingRevisionError(error)) {
+          filter = { ...filter, branch: fallbackBranch(get().repo, filter.branch) };
+          set({ logFilter: filter });
+          continue;
+        }
+        set({ logLoading: false });
+        get().toast('error', 'Could not load the Git log.', errorDetail(error));
+        return;
+      }
+    }
+  },
+
+  async loadMore() {
+    // One page at a time keeps the first paint quick on long histories.
+    const nextLimit = Math.min(get().logLimit + LOG_PAGE, Math.max(1, get().config.logLimit), 20_000);
+    if (nextLimit <= get().logLimit) return;
+    set({ logLimit: nextLimit });
+    await get().loadLog();
+  },
+
+  async selectCommit(sha, parent) {
+    const parentKey = parent ?? null;
+    set({
+      selectedSha: sha,
+      selectedParent: parentKey,
+      commitFiles: [],
+      commitFilesLoading: true,
+      preview: null,
+      previewDiff: null,
+      previewError: null,
+    });
+    void get().loadContaining(sha);
+    try {
+      const files = await bridge.request<GitCommitFile[]>(GIT_METHODS.commitFiles, {
+        sha,
+        parent: parent ?? undefined,
+      });
+      if (get().selectedSha === sha && get().selectedParent === parentKey) {
+        set({ commitFiles: files, commitFilesLoading: false });
+      }
+    } catch (error) {
+      if (get().selectedSha !== sha || get().selectedParent !== parentKey) return;
+      set({ commitFilesLoading: false });
+      get().toast('error', 'Could not load commit files.', errorDetail(error));
+    }
+  },
+
+  clearCommit() {
+    set({
+      selectedSha: null,
+      selectedParent: null,
+      commitFiles: [],
+      preview: null,
+      previewDiff: null,
+      previewError: null,
+    });
+  },
+
+  async previewCommitFile(params) {
+    set({
+      preview: params,
+      previewDiff: null,
+      previewLoading: true,
+      previewError: null,
+    });
+    const isCurrent = () =>
+      get().preview?.path === params.path &&
+      get().preview?.origPath === params.origPath &&
+      get().preview?.sha === params.sha &&
+      get().preview?.parent === params.parent;
+    try {
+      const diff = await bridge.request<FileDiff | null>(GIT_METHODS.fileDiff, {
+        path: params.path,
+        origPath: params.origPath,
+        scope: 'commit',
+        sha: params.sha,
+        parent: params.parent,
+      });
+      if (!isCurrent()) return;
+      set({ previewDiff: diff, previewLoading: false });
+    } catch (error) {
+      if (!isCurrent()) return;
+      set({ previewLoading: false, previewError: errorDetail(error) });
+    }
+  },
+
+  closePreview() {
+    set({ preview: null, previewDiff: null, previewError: null });
+  },
+
+  async loadContaining(sha) {
+    if (get().containing[sha]) return;
+    const generation = historyGeneration;
+    try {
+      const branches = await bridge.request<GitContainingBranch[]>(GIT_METHODS.branchesContaining, { sha });
+      if (generation !== historyGeneration) return;
+      set((state) => ({ containing: { ...state.containing, [sha]: branches } }));
+    } catch {
+      // Leave it uncached so selecting the commit again retries.
+    }
+  },
+  async openDiffTab(params) {
+    const id = `diff:${params.scope}:${params.sha ?? ''}:${params.parent ?? ''}:${params.base ?? ''}:${params.workingTree ? 'WT' : (params.head ?? '')}:${params.path}`;
+    ensureTab(set, get, {
+      id,
+      kind: 'diff',
+      title: `${fileName(params.path)} · diff`,
+      closable: true,
+      path: params.path,
+      origPath: params.origPath,
+      scope: params.scope,
+      sha: params.sha,
+      parent: params.parent,
+      base: params.base,
+      head: params.head,
+      workingTree: params.workingTree,
+    });
+    await loadDiffForTab(get, set, id);
+  },
+
+  activateTab(id) {
+    focusTab(get, set, id);
+  },
+
+  closeTab(id) {
+    const { tabs, activeTab } = get();
+    const tab = tabs.find((item) => item.id === id);
+    if (!tab?.closable) return;
+    const index = tabs.findIndex((item) => item.id === id);
+    const next = tabs.filter((item) => item.id !== id);
+    if (activeTab !== id) {
+      set({ tabs: next });
+      return;
+    }
+    const nextActive = (next[Math.max(0, index - 1)] ?? next[0])?.id ?? 'log';
+    set({ tabs: next, activeTab: nextActive });
+    loadTabData(get, set, nextActive);
+  },
+
+  async openReflog() {
+    ensureTab(set, get, { id: 'reflog', kind: 'reflog', title: 'Reflog', closable: true });
+    set({ reflogLoading: true });
+    try {
+      const entries = await bridge.request<GitReflogEntry[]>(GIT_METHODS.reflog, { limit: 200 });
+      set({ reflog: entries, reflogLoading: false });
+    } catch (error) {
+      set({ reflogLoading: false });
+      get().toast('error', 'Could not read the reflog.', errorDetail(error));
+    }
+  },
+
+  openCompare(params) {
+    const id = `compare:${params.base}:${params.workingTree ? 'WORKTREE' : (params.head ?? '')}`;
+    const title = params.workingTree
+      ? `${params.base} ↔ working tree`
+      : `${params.base} ↔ ${params.head ?? ''}`;
+    ensureTab(set, get, {
+      id,
+      kind: 'compare',
+      title: `Compare ${title}`,
+      closable: true,
+      base: params.base,
+      head: params.head,
+      workingTree: params.workingTree,
+    });
+  },
+
+  async openConsole() {
+    ensureTab(set, get, { id: 'console', kind: 'console', title: 'Git Console', closable: true });
+    await get().loadConsole();
+  },
+
+  async loadConsole() {
+    const requestId = ++consoleRequestSeq;
+    set({ consoleLoading: true });
+    try {
+      const entries = await bridge.request<GitConsoleEntry[]>(GIT_METHODS.consoleLog);
+      if (requestId !== consoleRequestSeq) return;
+      set({ consoleEntries: entries, consoleLoading: false });
+    } catch {
+      if (requestId === consoleRequestSeq) set({ consoleLoading: false });
+    }
+  },
+
+  async runConsole(command) {
+    if (!command.trim()) return;
+    set({ consoleLoading: true });
+    try {
+      await bridge.request<GitConsoleEntry>(GIT_METHODS.consoleRun, { command });
+      await get().loadConsole();
+      await get().refreshAll();
+    } catch (error) {
+      set({ consoleLoading: false });
+      get().toast('error', 'Could not run the git command.', errorDetail(error));
+    }
+  },
+
+  async clearConsole() {
+    await bridge.request(GIT_METHODS.consoleClear);
+    set({ consoleEntries: [] });
+  },
+
+  async reflogCheckout(entry) {
+    const name = await get().input(
+      'Create a branch at this reflog entry',
+      `restore/${entry.sha.slice(0, 7)}`,
+    );
+    if (!name) return;
+    const result = await get().runAction(GIT_METHODS.createBranch, {
+      name,
+      startPoint: entry.sha,
+      checkout: true,
+    });
+    if (result.ok) {
+      set({ activeTab: 'log' });
+      void get().loadLog({ all: true });
+    }
+  },
+
+  async openBlame(path) {
+    const id = `blame:${path}`;
+    const tab: Extract<GitTab, { kind: 'blame' }> = {
+      id,
+      kind: 'blame',
+      title: `${fileName(path)} · blame`,
+      closable: true,
+      path,
+    };
+    ensureTab(set, get, tab);
+    await loadBlameForTab(get, set, tab);
+  },
+
+  async openHistory(path) {
+    const id = `history:${path}`;
+    const tab: Extract<GitTab, { kind: 'history' }> = {
+      id,
+      kind: 'history',
+      title: `${fileName(path)} · history`,
+      closable: true,
+      path,
+    };
+    ensureTab(set, get, tab);
+    await loadHistoryForTab(get, set, tab);
+  },
+
+  async loadStash() {
+    try {
+      const entries = await bridge.request<GitStashEntry[]>(GIT_METHODS.stash, { action: 'list' });
+      set({ stashEntries: Array.isArray(entries) ? entries : [] });
+    } catch {
+      set({ stashEntries: [] });
+    }
+  },
+
+  async loadWorktrees() {
+    try {
+      const entries = await bridge.request<GitWorktree[]>(GIT_METHODS.worktreeList);
+      set({ worktrees: Array.isArray(entries) ? entries : [] });
+    } catch {
+      set({ worktrees: [] });
+    }
+  },
+
+  async selectChangesFile(selection) {
+    const requestId = ++changesRequestSeq;
+    set({
+      changesSelection: selection,
+      changesLoading: true,
+      changesDiff: null,
+      changesSelectedHunks: [],
+      lineSelection: {},
+    });
+    try {
+      const diff = await bridge.request<FileDiff | null>(GIT_METHODS.fileDiff, {
+        path: selection.entry.path,
+        origPath: selection.entry.origPath,
+        scope: selection.scope,
+      });
+      if (requestId !== changesRequestSeq) return;
+      set({
+        changesDiff: diff,
+        changesLoading: false,
+        changesSelectedHunks: diff?.hunks.map((hunk) => hunk.id) ?? [],
+      });
+    } catch (error) {
+      if (requestId !== changesRequestSeq) return;
+      set({ changesLoading: false });
+      get().toast('error', 'Could not load the file diff.', errorDetail(error));
+    }
+  },
+
+  clearChangesSelection() {
+    changesRequestSeq += 1;
+    set({
+      changesSelection: null,
+      changesDiff: null,
+      changesLoading: false,
+      changesSelectedHunks: [],
+      lineSelection: {},
+    });
+  },
+
+  async refreshAll() {
+    // Branches and HEAD move under the cache, so start a refresh from scratch.
+    set({ containing: {} });
+    try {
+      const state = await bridge.request<GitRepoState>(GIT_METHODS.state);
+      set({ repo: state });
+      await get().loadLog();
+      await get().loadStash();
+      void get().loadWorktrees();
+      const selection = get().changesSelection;
+      if (selection) {
+        const updated = state.entries.find(
+          (entry) => entry.path === selection.entry.path && entryInScope(entry, selection.scope),
+        );
+        if (updated) await get().selectChangesFile({ entry: updated, scope: selection.scope });
+        else get().clearChangesSelection();
+      }
+      const active = get().tabs.find((tab) => tab.id === get().activeTab);
+      if (active?.kind === 'diff') await loadDiffForTab(get, set, active.id);
+    } catch (error) {
+      get().toast('error', 'Could not refresh the repository.', errorDetail(error));
+    }
+  },
+
+  async handleOpenView(view) {
+    if (view.kind === 'blame') await get().openBlame(view.path);
+    else if (view.kind === 'history') await get().openHistory(view.path);
+    else if (view.kind === 'commit') {
+      set({ activeTab: 'log' });
+      // Show every commit: a narrowed filter could hide the requested one.
+      await get().loadLog({
+        all: true,
+        branch: null,
+        unpushed: false,
+        author: '',
+        since: '',
+        until: '',
+        path: '',
+        firstParent: false,
+        noMerges: false,
+        sort: 'topo',
+      });
+      await get().selectCommit(view.sha);
+    }
+  },
+
+  async goToRevision(input) {
+    const value = input.trim();
+    if (!value) return;
+    try {
+      const sha = await bridge.request<string | null>(GIT_METHODS.resolveRevision, { ref: value });
+      if (!sha) {
+        get().toast('warning', `No commit matches “${value}”.`);
+        return;
+      }
+      await get().handleOpenView({ kind: 'commit', sha });
+    } catch (error) {
+      get().toast('error', 'Could not resolve the revision.', errorDetail(error));
+    }
+  },
+
+  setMessage(message) {
+    set({ message });
+    bridge.setState({ ...(bridge.getState<Record<string, unknown>>() ?? {}), message });
+  },
+  setAmend(value) {
+    set({ amend: value });
+  },
+  setSignoff(value) {
+    set({ signoff: value });
+  },
+  setAuthor(value) {
+    set({ author: value });
+  },
+  setRunHooks(value) {
+    set({ runHooks: value });
+  },
+  toast(kind, message, detail) {
+    set((state) => {
+      // A retrying operation must not bury the view under identical cards.
+      if (
+        state.toasts.some(
+          (toast) => toast.kind === kind && toast.message === message && toast.detail === detail,
+        )
+      ) {
+        return {};
+      }
+      const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      return { toasts: [...state.toasts, { id, kind, message, detail }].slice(-MAX_TOASTS) };
+    });
+  },
+  dismissToast(id) {
+    set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) }));
+  },
+  setBusy(value) {
+    set({ busy: value });
+  },
+  setHunks(ids) {
+    set({ selectedHunks: ids });
+  },
+  setChangesHunks(ids) {
+    set({ changesSelectedHunks: ids });
+  },
+
+  async runAction(method, params, success) {
+    set({ busy: method });
+    try {
+      const result = await bridge.request<GitActionResult>(method, params, 180_000);
+      if (!result.ok) {
+        if (result.message !== 'Cancelled.') {
+          get().toast('error', result.message ?? 'Git command failed.', result.stderr);
+        }
+      } else if (success) {
+        get().toast('success', success, result.message || undefined);
+      }
+      await get().refreshAll();
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const detail = errorDetail(error);
+      get().toast('error', message, detail);
+      return { ok: false, message };
+    } finally {
+      set({ busy: null });
+    }
+  },
+
+  async stage(entry) {
+    await get().runAction(GIT_METHODS.stage, { paths: [{ path: entry.path, origPath: entry.origPath }] });
+  },
+  async unstage(entry) {
+    await get().runAction(GIT_METHODS.unstage, { paths: [{ path: entry.path, origPath: entry.origPath }] });
+  },
+  async stageEntries(entries) {
+    if (entries.length === 0) return;
+    await get().runAction(GIT_METHODS.stage, {
+      paths: entries.map((entry) => ({ path: entry.path, origPath: entry.origPath })),
+    });
+  },
+  async unstageEntries(entries) {
+    if (entries.length === 0) return;
+    await get().runAction(GIT_METHODS.unstage, {
+      paths: entries.map((entry) => ({ path: entry.path, origPath: entry.origPath })),
+    });
+  },
+  async discard(entry, scope = 'all') {
+    const confirmed = await bridge.request<boolean>(GIT_METHODS.confirm, {
+      title: `Discard changes in “${fileName(entry.path)}”?`,
+      detail:
+        entry.status === 'untracked'
+          ? 'The untracked file will be deleted from disk.'
+          : scope === 'worktree'
+            ? 'Unstaged changes will be permanently discarded.'
+            : 'Staged and unstaged changes will be permanently discarded.',
+      confirmLabel: 'Discard',
+    });
+    if (!confirmed) return;
+    await get().runAction(GIT_METHODS.discard, {
+      path: entry.path,
+      origPath: entry.origPath,
+      scope,
+    });
+    get().clearChangesSelection();
+  },
+  async discardEntries(items) {
+    if (items.length === 0) return;
+    await get().runAction(GIT_METHODS.discardMany, {
+      entries: items.map(({ entry, scope }) => ({
+        path: entry.path,
+        origPath: entry.origPath,
+        // A row from the Changes group only discards unstaged work; a staged row discards both.
+        scope: scope === 'staged' ? 'all' : 'worktree',
+      })),
+    });
+    get().clearChangesSelection();
+  },
+  async resolveConflict(path, side) {
+    await get().runAction(
+      GIT_METHODS.resolveConflict,
+      { path, side },
+      side === 'ours' ? 'Kept the current changes.' : 'Accepted the incoming changes.',
+    );
+  },
+
+  toggleLine(hunkId, index) {
+    const current = get().lineSelection;
+    const lines = current[hunkId] ?? [];
+    const next = lines.includes(index) ? lines.filter((value) => value !== index) : [...lines, index];
+    const selection = { ...current };
+    if (next.length === 0) delete selection[hunkId];
+    else selection[hunkId] = next;
+    set({ lineSelection: selection });
+  },
+
+  clearLines() {
+    set({ lineSelection: {} });
+  },
+
+  async applyLines(mode, selectionKind) {
+    const selection = selectedFile(get(), selectionKind);
+    const hunks = lineHunkSelections(get().lineSelection);
+    if (!selection || hunks.length === 0) {
+      get().toast('warning', 'Select at least one line.');
+      return;
+    }
+    const result = await get().runAction(
+      mode === 'stage' ? GIT_METHODS.stageLines : GIT_METHODS.unstageLines,
+      { ...selection, hunks },
+    );
+    if (result.ok) set({ lineSelection: {} });
+  },
+
+  async discardLines() {
+    const selection = selectedFile(get(), 'changes');
+    const hunks = lineHunkSelections(get().lineSelection);
+    if (!selection || hunks.length === 0) {
+      get().toast('warning', 'Select at least one line.');
+      return;
+    }
+    const result = await get().runAction(GIT_METHODS.discardLines, { ...selection, hunks });
+    if (result.ok) set({ lineSelection: {} });
+  },
+
+  async applyHunks(mode, selectionKind) {
+    const selection = selectedFile(get(), selectionKind);
+    const diff = selectionKind === 'changes' ? get().changesDiff : get().diff;
+    const hunkIds = selectionKind === 'changes' ? get().changesSelectedHunks : get().selectedHunks;
+    if (!selection || !diff || hunkIds.length === 0) {
+      get().toast('warning', 'Select at least one hunk.');
+      return;
+    }
+    const method =
+      mode === 'stage'
+        ? GIT_METHODS.stageHunks
+        : mode === 'unstage'
+          ? GIT_METHODS.unstageHunks
+          : GIT_METHODS.discardHunks;
+    if (mode === 'discard') {
+      const confirmed = await bridge.request<boolean>(GIT_METHODS.confirm, {
+        title: 'Discard the selected hunks?',
+        detail: 'The selected changes will be removed from the working tree.',
+        command: 'git apply --reverse (selected hunks)',
+        confirmLabel: 'Discard',
+      });
+      if (!confirmed) return;
+    }
+    await get().runAction(method, {
+      path: selection.path,
+      origPath: selection.origPath,
+      hunkIds,
+    });
+  },
+
+  async commit(push) {
+    const { message, amend, signoff, author, runHooks } = get();
+    if (!message.trim() && !amend) {
+      get().toast('warning', 'Enter a commit message.');
+      return;
+    }
+    const result = await get().runAction(
+      GIT_METHODS.commit,
+      {
+        message,
+        amend,
+        signoff,
+        push,
+        ...(author.trim() ? { author: author.trim() } : {}),
+        ...(!runHooks ? { noVerify: true } : {}),
+      },
+      push ? 'Committed and pushed.' : 'Committed.',
+    );
+    if (result.ok) {
+      set({
+        message: get().repo?.commitTemplate ?? '',
+        amend: false,
+      });
+    }
+  },
+
+  async commitSelected(entries) {
+    if (entries.length === 0) return;
+    let { message } = get();
+    if (!message.trim()) {
+      const input = await get().input('Commit message', '');
+      if (!input || !input.trim()) return;
+      message = input;
+    }
+    const { signoff, author, runHooks } = get();
+    const result = await get().runAction(
+      GIT_METHODS.commit,
+      {
+        message,
+        signoff,
+        paths: entries.map((entry) => ({ path: entry.path, origPath: entry.origPath })),
+        ...(author.trim() ? { author: author.trim() } : {}),
+        ...(!runHooks ? { noVerify: true } : {}),
+      },
+      `Committed ${entries.length} ${entries.length === 1 ? 'file' : 'files'}.`,
+    );
+    if (result.ok) set({ message: get().repo?.commitTemplate ?? '' });
+  },
+
+  async checkout(ref) {
+    await get().runAction(GIT_METHODS.checkout, { ref }, `Checked out ${ref}.`);
+  },
+  async checkoutRebase(ref) {
+    const previous = get().repo?.branch;
+    if (!previous) {
+      get().toast('warning', 'Check out a branch first.');
+      return;
+    }
+    const checkedOut = await get().runAction(GIT_METHODS.checkout, { ref }, `Checked out ${ref}.`);
+    if (!checkedOut.ok) return;
+    await get().runAction(GIT_METHODS.rebase, { ref: previous }, `Rebased ${ref} onto ${previous}.`);
+  },
+  async createBranch(startPoint) {
+    const name = await get().input('New branch name', '');
+    if (!name) return;
+    await get().runAction(
+      GIT_METHODS.createBranch,
+      { name, startPoint, checkout: true },
+      `Created branch ${name}.`,
+    );
+  },
+  async deleteBranch(name, remote, force) {
+    await get().runAction(
+      GIT_METHODS.deleteBranch,
+      remote
+        ? { name, remote: remote.remote, remoteBranch: remote.remoteBranch }
+        : { name, ...(force ? { force: true } : {}) },
+      `Deleted ${remote ? 'remote ' : ''}branch ${name}.`,
+    );
+  },
+  async deleteBranches(names, force) {
+    if (names.length === 0) return;
+    await get().runAction(
+      GIT_METHODS.deleteBranches,
+      { names, ...(force ? { force: true } : {}) },
+      `Deleted ${names.length} ${names.length === 1 ? 'branch' : 'branches'}.`,
+    );
+  },
+  async renameBranch(from) {
+    const to = await get().input('Rename branch', from);
+    if (!to || to === from) return;
+    await get().runAction(GIT_METHODS.renameBranch, { from, to }, `Renamed branch to ${to}.`);
+  },
+  async merge(ref) {
+    await get().runAction(GIT_METHODS.merge, { ref }, `Merged ${ref}.`);
+  },
+  async rebase(ref) {
+    await get().runAction(GIT_METHODS.rebase, { ref }, `Rebased onto ${ref}.`);
+  },
+  async checkoutRevision(sha) {
+    await get().runAction(GIT_METHODS.checkout, { ref: sha }, `Checked out ${shortSha(sha)} (detached).`);
+  },
+  async cherryPick(sha) {
+    await get().runAction(GIT_METHODS.cherryPick, { sha }, `Cherry-picked ${shortSha(sha)}.`);
+  },
+  async cherryPickMany(shas) {
+    if (shas.length === 0) return;
+    await get().runAction(
+      GIT_METHODS.cherryPickMany,
+      { shas },
+      `Cherry-picked ${shas.length} ${shas.length === 1 ? 'commit' : 'commits'}.`,
+    );
+  },
+  async cherryPickFile(sha, path, origPath) {
+    await get().runAction(
+      GIT_METHODS.cherryPickFile,
+      { sha, path, origPath },
+      `Applied changes to ${fileName(path)} from ${shortSha(sha)}.`,
+    );
+  },
+  async revertCommit(sha) {
+    await get().runAction(GIT_METHODS.revertCommit, { sha }, `Reverted ${shortSha(sha)}.`);
+  },
+  async revertMany(shas) {
+    if (shas.length === 0) return;
+    await get().runAction(
+      GIT_METHODS.revertMany,
+      { shas },
+      `Reverted ${shas.length} ${shas.length === 1 ? 'commit' : 'commits'}.`,
+    );
+  },
+  async revertFile(sha, path, origPath) {
+    await get().runAction(
+      GIT_METHODS.revertFile,
+      { sha, path, origPath },
+      `Reverted changes to ${fileName(path)}.`,
+    );
+  },
+  async rewordCommit(sha, currentMessage, body) {
+    const subject = await get().input('Commit message', currentMessage);
+    if (!subject || subject === currentMessage) return;
+    // The dialog edits the subject line; a commit body stays untouched.
+    const message = body?.trim() ? `${subject}\n\n${body}` : subject;
+    await get().runAction(GIT_METHODS.rewordCommit, { sha, message }, 'Commit message updated.');
+  },
+  async fixupCommit(sha, target) {
+    await get().runAction(
+      GIT_METHODS.fixupCommit,
+      { sha, target },
+      `Fixed up ${shortSha(sha)} into ${shortSha(target)}.`,
+    );
+  },
+  async squashCommits(shas, suggestedMessage) {
+    if (shas.length < 2) {
+      get().toast('warning', 'Select at least two commits to squash.');
+      return;
+    }
+    const message = await get().input('Squash commit message', suggestedMessage);
+    if (!message || !message.trim()) return;
+    await get().runAction(GIT_METHODS.squashCommits, { shas, message }, 'Commits squashed.');
+  },
+  async dropCommits(shas) {
+    if (shas.length === 0) return;
+    await get().runAction(
+      GIT_METHODS.dropCommits,
+      { shas },
+      `Dropped ${shas.length} ${shas.length === 1 ? 'commit' : 'commits'}.`,
+    );
+  },
+  async rebasePlan(params) {
+    try {
+      return await bridge.request<GitRebasePlan>(GIT_METHODS.rebasePlan, params);
+    } catch (error) {
+      get().toast('error', 'Could not load the rebase plan.', errorDetail(error));
+      return null;
+    }
+  },
+  async interactiveRebase(params) {
+    await get().runAction(GIT_METHODS.interactiveRebase, params, 'Rebase finished.');
+  },
+  async continueOperation() {
+    const operation = get().repo?.operation ?? 'operation';
+    await get().runAction(GIT_METHODS.continueOperation, {}, `${operation} continued.`);
+  },
+  async skipOperation() {
+    await get().runAction(GIT_METHODS.skipOperation, {}, 'Commit skipped.');
+  },
+  async reset(sha, mode) {
+    await get().runAction(GIT_METHODS.reset, { sha, mode }, `Reset (${mode}) to ${shortSha(sha)}.`);
+  },
+  async createTag(sha) {
+    const name = await get().input('New tag name', '');
+    if (!name) return;
+    const message = await get().input('Tag message (leave empty for a lightweight tag)', '');
+    await get().runAction(
+      GIT_METHODS.createTag,
+      { name, sha, ...(message?.trim() ? { message: message.trim() } : {}) },
+      `Created tag ${name}.`,
+    );
+  },
+  async deleteTag(name) {
+    await get().runAction(GIT_METHODS.deleteTag, { name }, `Deleted tag ${name}.`);
+  },
+  async stashPush(includeUntracked) {
+    const message = await get().input('Stash message', '');
+    if (message === null) return;
+    await get().runAction(
+      GIT_METHODS.stash,
+      { action: 'push', message: message || undefined, includeUntracked: includeUntracked || undefined },
+      'Changes stashed.',
+    );
+  },
+  async stashAction(action, index) {
+    const label =
+      action === 'pop'
+        ? 'Applied and dropped stash.'
+        : action === 'apply'
+          ? 'Applied stash.'
+          : 'Dropped stash.';
+    await get().runAction(GIT_METHODS.stash, { action, index }, label);
+  },
+  async addWorktree(branchName) {
+    let branch = branchName?.trim() ?? '';
+    if (!branch) {
+      const value = await get().input('Branch name for the new worktree', '');
+      if (!value) return;
+      branch = value.trim();
+    }
+    const exists = get().repo?.refs.some((ref) => ref.kind === 'local' && ref.name === branch);
+    const folder = await bridge.request<string | null>(GIT_METHODS.pickFolder, {
+      title: 'Choose a folder for the worktree',
+    });
+    if (!folder) return;
+    await get().runAction(
+      GIT_METHODS.worktreeAdd,
+      { path: folder, branch, create: !exists },
+      `Worktree ready at ${folder}.`,
+    );
+  },
+  async removeWorktree(path) {
+    await get().runAction(GIT_METHODS.worktreeRemove, { path }, 'Worktree removed.');
+  },
+  async createPatch(params, mode) {
+    try {
+      const patch = await bridge.request<string>(GIT_METHODS.createPatch, params);
+      if (!patch.trim()) {
+        get().toast('warning', 'There are no changes to include in the patch.');
+        return;
+      }
+      if (mode === 'copy') {
+        await get().copy(patch, 'Patch copied to clipboard.');
+        return;
+      }
+      const name =
+        params.scope === 'commit'
+          ? `${shortSha(params.sha ?? 'commit')}.patch`
+          : params.scope === 'staged'
+            ? 'staged-changes.patch'
+            : 'local-changes.patch';
+      const saved = await bridge.request<GitSaveFileResult>(GIT_METHODS.saveFile, {
+        suggestedName: name,
+        content: patch,
+      });
+      if (saved.ok && saved.path) get().toast('success', `Saved patch to ${saved.path}.`);
+    } catch (error) {
+      get().toast('error', 'Could not create the patch.', errorDetail(error));
+    }
+  },
+  async applyPatch() {
+    set({ busy: GIT_METHODS.applyPatch });
+    try {
+      const result = await bridge.request<GitApplyPatchResult>(GIT_METHODS.applyPatch, {}, 180_000);
+      if (result.cancelled) return;
+      if (!result.ok) {
+        if (result.message !== 'Cancelled.') {
+          get().toast('error', result.message ?? 'Could not apply the patch.', result.stderr);
+        }
+        return;
+      }
+      get().toast('success', 'Patch applied.');
+      await get().refreshAll();
+    } catch (error) {
+      get().toast('error', 'Could not apply the patch.', errorDetail(error));
+    } finally {
+      set({ busy: null });
+    }
+  },
+  async addRemote() {
+    const name = await get().input('Remote name', 'origin');
+    if (!name || !name.trim()) return;
+    const url = await get().input(`URL for remote “${name.trim()}”`, '');
+    if (!url || !url.trim()) return;
+    await get().runAction(
+      GIT_METHODS.addRemote,
+      { name: name.trim(), url: url.trim() },
+      `Added remote ${name.trim()}.`,
+    );
+  },
+  async openInEditor(path, sha, revision) {
+    await bridge.request(GIT_METHODS.openFile, {
+      path,
+      ...(sha ? { sha } : {}),
+      ...(revision ? { revision: true } : {}),
+    });
+  },
+  async copy(text, message) {
+    await bridge.request(GIT_METHODS.copy, { text });
+    get().toast('success', message ?? 'Copied to clipboard.');
+  },
+  async input(prompt, value) {
+    return bridge.request<string | null>(GIT_METHODS.input, { prompt, value });
+  },
+}));
+
+/**
+ * A branch filter can outlive its branch (deleted, renamed or pruned): fall back
+ * to the current branch, or HEAD, instead of asking git for a dead ref.
+ */
+function resolveLogFilter(filter: GitLogFilter, repo: GitRepoState | null): GitLogFilter {
+  // "Unpushed" and "All branches" are mutually exclusive modes.
+  const normalized = filter.all && filter.unpushed ? { ...filter, unpushed: false } : filter;
+  if (!normalized.branch || !repo) return normalized;
+  if (normalized.branch === repo.branch) return normalized;
+  if (repo.refs.some((ref) => ref.name === normalized.branch)) return normalized;
+  return { ...normalized, branch: fallbackBranch(repo, normalized.branch) };
+}
+
+function fallbackBranch(repo: GitRepoState | null, stale: string): string | null {
+  const branch = repo?.branch ?? null;
+  if (!branch || branch === stale) return null;
+  if (!repo?.refs.some((ref) => ref.name === branch)) return null;
+  return branch;
+}
+
+function isMissingRevisionError(error: unknown): boolean {
+  const text = `${error instanceof Error ? error.message : String(error)}\n${errorDetail(error) ?? ''}`;
+  return /unknown revision or path not in the working tree|ambiguous argument|bad revision|unknown revision/i.test(
+    text,
+  );
+}
+
+function tabDiffSelection(state: GitUiState): { path: string; origPath?: string } | null {
+  const tab = state.tabs.find((item) => item.id === state.activeTab);
+  if (!tab || tab.kind !== 'diff') return null;
+  return { path: tab.path, origPath: tab.origPath };
+}
+
+function selectedFile(
+  state: GitUiState,
+  kind: 'changes' | 'tab',
+): { path: string; origPath?: string } | null {
+  if (kind === 'changes') {
+    const changes = state.changesSelection;
+    return changes ? { path: changes.entry.path, origPath: changes.entry.origPath } : null;
+  }
+  return tabDiffSelection(state);
+}
+
+function lineHunkSelections(lines: Record<string, number[]>): Array<{ hunkId: string; lines: number[] }> {
+  return Object.entries(lines)
+    .filter(([, indexes]) => indexes.length > 0)
+    .map(([hunkId, indexes]) => ({ hunkId, lines: indexes }));
+}
+
+/** A file is in the staged group when its index moved, in the worktree group otherwise. */
+export function entryInScope(entry: GitStatusEntry, scope: 'worktree' | 'staged'): boolean {
+  return scope === 'staged' ? entry.index !== '.' : entry.worktree !== '.' || entry.status === 'untracked';
+}
+
+/**
+ * Activates `tab`, adding it to the strip first when the window does not carry
+ * it yet. Tab ids are derived from what the tab shows, so a repeat finds it.
+ */
+function ensureTab(
+  set: (partial: Partial<GitUiState> | ((state: GitUiState) => Partial<GitUiState>)) => void,
+  get: () => GitUiState,
+  tab: GitTab,
+): void {
+  if (!get().tabs.some((item) => item.id === tab.id)) {
+    set((state) => ({ tabs: [...state.tabs, tab] }));
+  }
+  set({ activeTab: tab.id });
+}
+
+async function loadDiffForTab(
+  get: () => GitUiState,
+  set: (partial: Partial<GitUiState>) => void,
+  id: string,
+): Promise<void> {
+  const tab = get().tabs.find((item) => item.id === id);
+  if (!tab || tab.kind !== 'diff') return;
+  set({ diffLoading: true, diffError: null });
+  try {
+    const diff = await bridge.request<FileDiff | null>(GIT_METHODS.fileDiff, {
+      path: tab.path,
+      origPath: tab.origPath,
+      scope: tab.scope,
+      sha: tab.sha,
+      parent: tab.parent,
+      base: tab.base,
+      head: tab.head,
+      workingTree: tab.workingTree,
+    });
+    if (get().activeTab === id) {
+      set({
+        diff,
+        diffLoading: false,
+        selectedHunks: diff?.hunks.map((hunk) => hunk.id) ?? [],
+      });
+    }
+  } catch (error) {
+    if (get().activeTab === id) {
+      set({ diffLoading: false, diffError: errorDetail(error) });
+    }
+  }
+}
+
+function focusTab(get: () => GitUiState, set: (partial: Partial<GitUiState>) => void, id: string): void {
+  const leavingLog = get().activeTab === 'log' && id !== 'log';
+  set({ activeTab: id, ...(leavingLog ? { preview: null, previewDiff: null, previewError: null } : {}) });
+  loadTabData(get, set, id);
+}
+
+function loadTabData(get: () => GitUiState, set: (partial: Partial<GitUiState>) => void, id: string): void {
+  const tab = get().tabs.find((item) => item.id === id);
+  if (!tab) return;
+  if (tab.kind === 'diff') {
+    void loadDiffForTab(get, set, id);
+  } else if (tab.kind === 'blame') {
+    void loadBlameForTab(get, set, tab);
+  } else if (tab.kind === 'history') {
+    void loadHistoryForTab(get, set, tab);
+  } else if (tab.kind === 'console') {
+    void get().loadConsole();
+  }
+}
+
+async function loadBlameForTab(
+  get: () => GitUiState,
+  set: (partial: Partial<GitUiState>) => void,
+  tab: Extract<GitTab, { kind: 'blame' }>,
+): Promise<void> {
+  // Clear the previous file's data so its rows never appear under this tab's header.
+  set({ blame: null, blameLoading: true });
+  try {
+    const blame = await bridge.request<GitBlameResult>(GIT_METHODS.blame, { path: tab.path });
+    if (get().activeTab === tab.id) set({ blame, blameLoading: false });
+  } catch (error) {
+    if (get().activeTab !== tab.id) return;
+    set({ blame: null, blameLoading: false });
+    get().toast('error', 'Could not load blame.', errorDetail(error));
+  }
+}
+
+async function loadHistoryForTab(
+  get: () => GitUiState,
+  set: (partial: Partial<GitUiState>) => void,
+  tab: Extract<GitTab, { kind: 'history' }>,
+): Promise<void> {
+  set({ history: null, historyLoading: true });
+  try {
+    const result = await bridge.request<{ entries: GitFileHistoryEntry[] }>(GIT_METHODS.fileHistory, {
+      path: tab.path,
+    });
+    if (get().activeTab === tab.id) set({ history: result.entries, historyLoading: false });
+  } catch (error) {
+    if (get().activeTab !== tab.id) return;
+    set({ history: null, historyLoading: false });
+    get().toast('error', 'Could not load file history.', errorDetail(error));
+  }
+}

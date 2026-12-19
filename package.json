@@ -1,0 +1,52 @@
+{
+  "name": "lattice",
+  "version": "0.20.0",
+  "private": true,
+  "description": "Lattice \u2014 Git and database tool windows for Cursor and VS Code.",
+  "homepage": "https://github.com/mustafaulker/lattice#readme",
+  "bugs": {
+    "url": "https://github.com/mustafaulker/lattice/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mustafaulker/lattice.git"
+  },
+  "workspaces": [
+    "packages/*",
+    "extensions/*"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:integration": "LATTICE_INTEGRATION=1 vitest run",
+    "smoke:host": "node tools/host-smoke.cjs",
+    "package": "npm run build && npm run package --workspaces --if-present",
+    "install:cursor": "node tools/install-cursor.mjs",
+    "format": "prettier --write \"**/*.{ts,tsx,mts,cjs,mjs,css,html,json,md,yml}\" --ignore-path .gitignore",
+    "format:check": "prettier --check \"**/*.{ts,tsx,mts,cjs,mjs,css,html,json,md,yml}\" --ignore-path .gitignore",
+    "verify": "npm run typecheck && npm run test",
+    "release:zip": "bash tools/make-release.sh",
+    "bump": "node tools/bump-version.mjs"
+  },
+  "overrides": {
+    "minimatch": "^11.0.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/vscode": "1.96.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "prettier": "^3.10.3",
+    "typescript": "5.9.3",
+    "vite": "^8.4.3",
+    "vitest": "^5.1.2"
+  },
+  "license": "MIT"
+}

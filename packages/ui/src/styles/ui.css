@@ -1,0 +1,1380 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+::selection {
+  background: var(--lat-selection);
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--lat-bg);
+  color: var(--lat-fg);
+  font-family: var(--lat-font);
+  font-size: var(--lat-base-size);
+  font-weight: var(--lat-font-weight);
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--lat-scrollbar);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: var(--lat-radius);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--lat-scrollbar-hover);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--lat-scrollbar-active);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.lat-app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--lat-bg);
+  color: var(--lat-fg);
+  font-family: var(--lat-font);
+  font-size: var(--lat-base-size);
+  font-weight: var(--lat-font-weight);
+  line-height: var(--lat-leading);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Keyboard focus is visible on every interactive surface. */
+:focus-visible {
+  outline: 2px solid var(--lat-accent);
+  outline-offset: 1px;
+}
+
+.lat-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.lat-row {
+  display: flex;
+  align-items: center;
+}
+
+.lat-faint {
+  color: var(--lat-fg-faint);
+}
+
+.lat-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--lat-space-3);
+  height: 28px;
+  padding: 0 var(--lat-space-5);
+  border: 1px solid transparent;
+  border-radius: var(--lat-radius-sm);
+  background: transparent;
+  color: var(--lat-fg);
+  font: inherit;
+  font-size: var(--lat-ui-size);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--lat-fast) var(--lat-ease),
+    border-color var(--lat-fast) var(--lat-ease),
+    color var(--lat-fast) var(--lat-ease),
+    box-shadow var(--lat-fast) var(--lat-ease);
+}
+
+.lat-btn:hover:not(:disabled) {
+  background: var(--lat-bg-hover);
+}
+
+.lat-btn:active:not(:disabled) {
+  background: var(--lat-bg-hover-strong);
+}
+
+.lat-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lat-btn.primary {
+  border-color: var(--lat-accent-edge);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, #ffffff 10%, var(--lat-accent-bg)),
+    var(--lat-accent-bg)
+  );
+  color: var(--lat-accent-fg);
+  box-shadow: var(--lat-shadow-1), var(--lat-inset-highlight);
+}
+
+.lat-btn.primary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, #000000 22%, var(--lat-accent-bg-hover));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, #ffffff 12%, var(--lat-accent-bg-hover)),
+    var(--lat-accent-bg-hover)
+  );
+}
+
+.lat-btn.primary:active:not(:disabled) {
+  background: var(--lat-accent-bg-hover);
+}
+
+.lat-btn.secondary {
+  border-color: var(--lat-border);
+  background: var(--lat-surface-2);
+  box-shadow: var(--lat-inset-highlight);
+}
+
+.lat-btn.secondary:hover:not(:disabled) {
+  border-color: var(--lat-border-strong);
+  background: var(--lat-surface-3);
+}
+
+.lat-btn.danger {
+  color: var(--lat-red);
+}
+
+.lat-btn.danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--lat-red) 35%, transparent);
+  background: color-mix(in srgb, var(--lat-red) 12%, transparent);
+}
+
+.lat-btn .count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: var(--lat-radius-pill);
+  background: var(--lat-bg-hover-strong);
+  color: var(--lat-fg-dim);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-btn.primary .count {
+  background: color-mix(in srgb, var(--lat-accent-fg) 22%, transparent);
+  color: var(--lat-accent-fg);
+}
+
+.lat-iconbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--lat-radius-xs);
+  background: transparent;
+  color: var(--lat-fg-dim);
+  cursor: pointer;
+  transition:
+    background var(--lat-fast) var(--lat-ease),
+    border-color var(--lat-fast) var(--lat-ease),
+    color var(--lat-fast) var(--lat-ease);
+}
+
+.lat-iconbtn:hover:not(:disabled) {
+  background: var(--lat-bg-hover);
+  color: var(--lat-fg);
+}
+
+.lat-iconbtn.on {
+  border-color: var(--lat-accent-line);
+  background: var(--lat-accent-soft);
+  color: var(--lat-accent-strong);
+}
+
+.lat-iconbtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.lat-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.lat-input,
+.lat-select,
+.lat-textarea {
+  min-width: 0;
+  border: 1px solid var(--lat-border-strong);
+  border-radius: var(--lat-radius);
+  background: var(--lat-bg-input);
+  color: var(--lat-fg);
+  font: inherit;
+  font-size: var(--lat-ui-size);
+  transition: border-color var(--lat-fast) var(--lat-ease);
+}
+
+.lat-input,
+.lat-select {
+  height: 28px;
+  padding: 0 var(--lat-space-4);
+}
+
+.lat-select {
+  padding-right: 22px;
+  cursor: pointer;
+}
+
+.lat-textarea {
+  padding: 8px;
+  resize: none;
+  line-height: 1.5;
+}
+
+.lat-input:hover,
+.lat-select:hover,
+.lat-textarea:hover {
+  border-color: var(--lat-border);
+}
+
+.lat-input:focus,
+.lat-select:focus,
+.lat-textarea:focus {
+  outline: none;
+  border-color: var(--lat-accent);
+  box-shadow:
+    0 0 0 1px var(--lat-accent),
+    0 0 0 3px color-mix(in srgb, var(--lat-accent) 18%, transparent);
+}
+
+.lat-search {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--lat-space-3);
+  height: 28px;
+  min-width: 0;
+  max-width: 380px;
+  padding: 0 var(--lat-space-4);
+  border: 1px solid var(--lat-hairline);
+  border-radius: var(--lat-radius-sm);
+  background: var(--lat-surface-1);
+  color: var(--lat-fg-faint);
+  transition:
+    border-color var(--lat-fast) var(--lat-ease),
+    background var(--lat-fast) var(--lat-ease),
+    box-shadow var(--lat-fast) var(--lat-ease);
+}
+
+.lat-search:hover {
+  border-color: var(--lat-border);
+  background: var(--lat-surface-2);
+}
+
+.lat-search:focus-within {
+  border-color: var(--lat-accent);
+  background: var(--lat-bg-raised);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lat-accent) 16%, transparent);
+}
+
+.lat-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--lat-fg);
+  font: inherit;
+  font-size: var(--lat-ui-size);
+}
+
+.lat-search input::placeholder {
+  color: var(--lat-placeholder);
+}
+
+.lat-check {
+  position: relative;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--lat-border-strong);
+  border-radius: calc(var(--lat-radius) * 0.6);
+  background: var(--lat-surface-1);
+  cursor: pointer;
+  transition:
+    background var(--lat-fast) var(--lat-ease),
+    border-color var(--lat-fast) var(--lat-ease),
+    box-shadow var(--lat-fast) var(--lat-ease);
+}
+
+.lat-check:hover {
+  border-color: var(--lat-accent);
+}
+
+.lat-check.on {
+  border-color: var(--lat-accent-bg);
+  background: var(--lat-accent-bg);
+  box-shadow: var(--lat-inset-highlight);
+}
+
+.lat-check.on::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  left: 4px;
+  width: 4px;
+  height: 8px;
+  border: solid var(--lat-accent-fg);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.lat-checkline {
+  display: flex;
+  align-items: center;
+  gap: var(--lat-space-4);
+  color: var(--lat-fg-dim);
+  font-size: var(--lat-meta-size);
+  cursor: pointer;
+}
+
+.lat-checkline:hover {
+  color: var(--lat-fg);
+}
+
+.lat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--lat-radius-pill);
+  background: transparent;
+  color: var(--lat-fg);
+  font: inherit;
+  font-size: var(--lat-ui-size);
+  cursor: pointer;
+  transition: background var(--lat-fast) var(--lat-ease);
+}
+
+.lat-pill:hover {
+  background: var(--lat-bg-hover);
+}
+
+.lat-pill .sub {
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-meta-size);
+}
+
+/* Build badge: the window's own version, set apart from the server's. */
+.lat-version {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border: 1px solid var(--lat-hairline);
+  border-radius: var(--lat-radius-pill);
+  color: var(--lat-fg-dim);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.lat-version .label {
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-font);
+  font-size: var(--lat-meta-size);
+  letter-spacing: 0.01em;
+}
+
+.lat-version .number {
+  color: var(--lat-fg-dim);
+}
+
+.lat-tabstrip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--lat-space-1);
+  height: var(--lat-tabstrip);
+  padding: 0 var(--lat-space-4);
+  border-bottom: 1px solid var(--lat-border);
+  background: var(--lat-bg-side);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.lat-tabstrip::-webkit-scrollbar {
+  display: none;
+}
+
+.lat-tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--lat-space-3);
+  height: 30px;
+  padding: 0 var(--lat-space-5);
+  border: 1px solid transparent;
+  border-radius: var(--lat-radius-sm) var(--lat-radius-sm) 0 0;
+  color: var(--lat-fg-dim);
+  font-size: var(--lat-ui-size);
+  font-weight: 500;
+  user-select: none;
+  cursor: pointer;
+  transition:
+    background var(--lat-fast) var(--lat-ease),
+    border-color var(--lat-fast) var(--lat-ease),
+    color var(--lat-fast) var(--lat-ease),
+    box-shadow var(--lat-fast) var(--lat-ease);
+}
+
+.lat-tab:hover {
+  background: var(--lat-bg-hover);
+  color: var(--lat-fg);
+}
+
+.lat-tab.active {
+  border-color: var(--lat-accent-line);
+  border-bottom-color: transparent;
+  background: var(--lat-tab-active-bg);
+  color: var(--lat-fg);
+  box-shadow:
+    inset 0 -2px 0 var(--lat-accent),
+    var(--lat-inset-highlight);
+}
+
+.lat-tab .name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lat-tab .badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  min-width: 17px;
+  justify-content: center;
+  padding: 0 5px;
+  border-radius: var(--lat-radius-pill);
+  background: var(--lat-bg-hover-strong);
+  color: var(--lat-fg-dim);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-tab.active .badge {
+  background: var(--lat-accent-soft);
+  color: var(--lat-accent-strong);
+}
+
+.lat-tab .x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-right: calc(var(--lat-space-2) * -1);
+  border-radius: var(--lat-radius-xs);
+  color: var(--lat-fg-faint);
+  opacity: 0;
+  transition:
+    opacity var(--lat-fast) var(--lat-ease),
+    background var(--lat-fast) var(--lat-ease);
+}
+
+.lat-tab:hover .x,
+.lat-tab.active .x,
+.lat-tab:focus-within .x {
+  opacity: 1;
+}
+
+.lat-tab .x:hover {
+  background: var(--lat-bg-hover-strong);
+  color: var(--lat-fg);
+}
+
+.lat-tabstrip .plus {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--lat-radius-sm);
+  background: var(--lat-bg-side);
+  color: var(--lat-fg-dim);
+  box-shadow: -8px 0 8px -6px color-mix(in srgb, #000000 35%, transparent);
+  cursor: pointer;
+}
+
+.lat-tabstrip .plus:hover {
+  background: var(--lat-bg-hover);
+  color: var(--lat-fg);
+}
+
+.lat-tabstrip .trailing {
+  display: flex;
+  flex: 1 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Shared label style for pane titles and grid column heads. */
+.lat-side-head,
+.lat-group-title,
+.lat-grid-head .cell {
+  font-size: var(--lat-label-size);
+  font-weight: 600;
+  letter-spacing: var(--lat-label-track);
+  text-transform: uppercase;
+}
+
+.lat-side-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--lat-space-3);
+  height: 32px;
+  padding: 0 var(--lat-space-5);
+  border-bottom: 1px solid var(--lat-hairline);
+  color: var(--lat-fg-dim);
+  user-select: none;
+}
+
+.lat-side-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.lat-side-body.flush {
+  padding: 0 6px;
+}
+
+.lat-group-title {
+  padding: var(--lat-space-5) var(--lat-space-5) var(--lat-space-2);
+  color: var(--lat-fg-faint);
+}
+
+.lat-tree {
+  padding: 2px 6px;
+}
+
+.lat-tree-row {
+  display: flex;
+  align-items: center;
+  gap: var(--lat-space-2);
+  height: var(--lat-row);
+  padding-right: var(--lat-space-4);
+  border-radius: var(--lat-radius-xs);
+  color: var(--lat-fg-dim);
+  font-size: var(--lat-ui-size);
+  white-space: nowrap;
+  cursor: default;
+  transition:
+    background var(--lat-fast) var(--lat-ease),
+    color var(--lat-fast) var(--lat-ease),
+    box-shadow var(--lat-fast) var(--lat-ease);
+}
+
+.lat-tree-row:hover {
+  background: var(--lat-bg-hover);
+  color: var(--lat-fg);
+}
+
+.lat-tree-row.selected {
+  background: var(--lat-accent-soft);
+  color: var(--lat-fg);
+  box-shadow: inset 2px 0 0 var(--lat-accent);
+}
+
+.lat-tree-row .chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  color: var(--lat-fg-faint);
+}
+
+.lat-tree-row .label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lat-tree-row .desc {
+  overflow: hidden;
+  color: var(--lat-fg-faint);
+  font-size: var(--lat-meta-size);
+  text-overflow: ellipsis;
+}
+
+.lat-tree-row .meta {
+  margin-left: auto;
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-tree-row .badge {
+  margin-left: auto;
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-grid-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.lat-grid {
+  min-width: 100%;
+  font-size: var(--lat-ui-size);
+}
+
+.lat-grid-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  align-items: stretch;
+  height: 32px;
+  border-bottom: 1px solid var(--lat-border-strong);
+  background: linear-gradient(180deg, var(--lat-surface-2), var(--lat-surface-1));
+}
+
+.lat-grid-head .cell + .cell {
+  box-shadow: inset 1px 0 0 var(--lat-hairline);
+}
+
+.lat-grid-head .cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 var(--lat-space-4);
+  overflow: hidden;
+  color: var(--lat-fg-dim);
+  white-space: nowrap;
+}
+
+.lat-grid-head .cell.right {
+  align-items: flex-end;
+}
+
+.lat-grid-head .cell .name {
+  display: flex;
+  align-items: center;
+  gap: var(--lat-space-2);
+  overflow: hidden;
+  color: var(--lat-fg-dim);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+}
+
+.lat-grid-head .cell.sortable:hover .name {
+  color: var(--lat-fg);
+}
+
+.lat-grid-head .cell.sortable {
+  cursor: pointer;
+}
+
+.lat-grid-head .cell.sortable:hover {
+  background: var(--lat-bg-hover);
+  color: var(--lat-fg);
+}
+
+.lat-grid-head .cell .sub {
+  color: color-mix(in srgb, var(--lat-fg-dim) 82%, transparent);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.lat-grid-head .rownum {
+  border-right: 1px solid var(--lat-hairline);
+}
+
+.lat-grid-filters {
+  position: sticky;
+  top: 32px;
+  z-index: 2;
+  align-items: stretch;
+  height: 30px;
+  border-bottom: 1px solid var(--lat-border);
+  background: var(--lat-surface-1);
+}
+
+.lat-grid-filters .cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0 6px;
+}
+
+.lat-grid-filters .rownum {
+  border-right: 1px solid var(--lat-hairline);
+}
+
+.lat-grid-filters input {
+  width: 100%;
+  height: 22px;
+  padding: 0 var(--lat-space-3);
+  border: 1px solid transparent;
+  border-radius: var(--lat-radius-xs);
+  outline: none;
+  background: var(--lat-bg-hover);
+  color: var(--lat-fg);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-grid-filters input:focus {
+  border-color: var(--lat-accent);
+  background: var(--lat-bg-raised);
+}
+
+.lat-grid-filters input::placeholder {
+  color: var(--lat-placeholder);
+}
+
+.lat-grid-body {
+  position: relative;
+}
+
+.lat-grid-row {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: grid;
+  align-items: center;
+  border-bottom: 1px solid var(--lat-hairline);
+  cursor: default;
+  transition:
+    background var(--lat-fast) var(--lat-ease),
+    box-shadow var(--lat-fast) var(--lat-ease);
+}
+
+.lat-grid-row:hover {
+  background: color-mix(in srgb, var(--lat-fg) 4.5%, transparent);
+}
+
+.lat-grid-row.selected {
+  background: var(--lat-accent-softer);
+  box-shadow: inset 2px 0 0 var(--lat-accent);
+}
+
+.lat-grid-row.zebra {
+  background: var(--lat-zebra-bg);
+}
+
+.lat-grid-row.zebra:hover {
+  background: var(--lat-bg-hover);
+}
+
+.lat-grid-row.zebra.selected {
+  background: var(--lat-accent-softer);
+}
+
+.lat-grid-row:not(:has(.cell.editing)) {
+  overflow: hidden;
+}
+
+.lat-grid-row .cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+  padding: 0 var(--lat-space-4);
+  overflow: hidden;
+  font-family: var(--lat-value-font);
+  font-size: var(--lat-mono-size);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lat-grid-row .cell.right {
+  justify-content: flex-end;
+  text-align: right;
+}
+
+.lat-grid-row .cell > *:not(.db-cell-edit) {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lat-grid-row .rownum {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  padding: 0 var(--lat-space-3);
+  border-right: 1px solid var(--lat-hairline);
+  background: color-mix(in srgb, var(--lat-fg) 3%, transparent);
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--lat-space-2);
+  padding: var(--lat-space-8) var(--lat-space-7);
+  color: var(--lat-fg-dim);
+  text-align: center;
+}
+
+.lat-empty-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: var(--lat-space-3);
+  border: 1px solid var(--lat-accent-line);
+  border-radius: var(--lat-radius-lg);
+  background: linear-gradient(160deg, var(--lat-accent-soft), transparent 70%), var(--lat-surface-1);
+  color: var(--lat-accent-strong);
+  box-shadow: var(--lat-inset-highlight), var(--lat-shadow-1);
+}
+
+.lat-empty .title {
+  color: var(--lat-fg);
+  font-size: var(--lat-title-size);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.lat-empty .hint {
+  max-width: 38ch;
+  color: var(--lat-fg-dim);
+  font-size: var(--lat-meta-size);
+  line-height: 1.6;
+}
+
+.lat-empty .lat-btn {
+  margin-top: var(--lat-space-4);
+}
+
+.lat-menu {
+  position: fixed;
+  z-index: 100;
+  min-width: 216px;
+  padding: var(--lat-space-1);
+  border: 1px solid var(--lat-hairline-strong);
+  border-radius: var(--lat-radius-lg);
+  background: var(--lat-overlay);
+  color: var(--lat-menu-fg);
+  box-shadow: var(--lat-shadow-2), var(--lat-inset-highlight);
+  animation: lat-menu-in var(--lat-fast) var(--lat-ease-out);
+}
+
+@keyframes lat-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.lat-menu-item {
+  display: flex;
+  align-items: center;
+  gap: var(--lat-space-4);
+  height: 28px;
+  padding: 0 var(--lat-space-4);
+  border-radius: var(--lat-radius-xs);
+  color: var(--lat-menu-fg);
+  font-size: var(--lat-ui-size);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lat-menu:focus-visible {
+  outline: none;
+}
+
+.lat-menu-item:hover,
+.lat-menu-item.focused {
+  background: var(--lat-accent-soft);
+  color: var(--lat-fg);
+}
+
+.lat-menu-item:hover .lat-icon,
+.lat-menu-item.focused .lat-icon {
+  color: var(--lat-accent-strong);
+}
+
+.lat-menu-item.danger:hover,
+.lat-menu-item.danger.focused {
+  background: color-mix(in srgb, var(--lat-red) 14%, transparent);
+  color: var(--lat-red);
+}
+
+.lat-menu-item.danger:hover .lat-icon,
+.lat-menu-item.danger.focused .lat-icon {
+  color: var(--lat-red);
+}
+
+.lat-menu-item.submenu {
+  position: relative;
+}
+
+.lat-menu-item .submenu-arrow {
+  margin-left: auto;
+  color: var(--lat-fg-faint);
+}
+
+.lat-submenu {
+  position: absolute;
+  top: -4px;
+  left: 100%;
+  min-width: 160px;
+  max-height: min(60vh, 320px);
+  overflow-y: auto;
+}
+
+.lat-submenu.flip {
+  left: auto;
+  right: 100%;
+}
+
+.lat-menu-item.danger {
+  color: var(--lat-red);
+}
+
+.lat-menu-item.disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lat-menu-item.disabled:hover {
+  background: transparent;
+}
+
+.lat-menu-item .trailing {
+  margin-left: auto;
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+}
+
+.lat-menu-sep {
+  height: 1px;
+  margin: var(--lat-space-2) var(--lat-space-3);
+  background: var(--lat-hairline);
+}
+
+.lat-toasts {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 380px;
+}
+
+.lat-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--lat-space-4);
+  padding: var(--lat-space-4) var(--lat-space-5);
+  border: 1px solid var(--lat-hairline-strong);
+  border-left: 2px solid var(--lat-accent);
+  border-radius: var(--lat-radius-lg);
+  background: var(--lat-overlay);
+  box-shadow: var(--lat-shadow-2);
+  font-size: var(--lat-ui-size);
+  animation: lat-toast-in var(--lat-med) var(--lat-ease-out);
+}
+
+.lat-toast > .lat-icon {
+  flex: none;
+}
+
+.lat-toast > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.lat-toast .x {
+  flex: none;
+  margin-left: auto;
+}
+
+.lat-toast.success {
+  border-left-color: var(--lat-green);
+}
+
+.lat-toast.error {
+  border-left-color: var(--lat-red);
+}
+
+.lat-toast.warning {
+  border-left-color: var(--lat-yellow);
+}
+
+.lat-toast.success > .lat-icon {
+  color: var(--lat-green);
+}
+
+.lat-toast.error > .lat-icon {
+  color: var(--lat-red);
+}
+
+.lat-toast.warning > .lat-icon {
+  color: var(--lat-yellow);
+}
+
+.lat-toast .detail {
+  margin-top: 2px;
+  color: var(--lat-fg-dim);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+@keyframes lat-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.lat-split {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.lat-split.vertical {
+  flex-direction: column;
+}
+
+.lat-split-first,
+.lat-split-second {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lat-split-second {
+  flex: 1;
+}
+
+.lat-resizer {
+  position: relative;
+  flex: none;
+  width: 1px;
+  background: var(--lat-border);
+  cursor: col-resize;
+}
+
+.lat-resizer.vertical {
+  width: auto;
+  height: 1px;
+  cursor: row-resize;
+}
+
+.lat-resizer::after {
+  position: absolute;
+  inset: -4px;
+  content: '';
+}
+
+.lat-resizer:hover,
+.lat-resizer.dragging {
+  background: var(--lat-accent);
+}
+
+.lat-statusline {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--lat-space-5);
+  height: var(--lat-status);
+  padding: 0 var(--lat-space-5);
+  border-top: 1px solid var(--lat-border);
+  background: var(--lat-bg-side);
+  color: var(--lat-fg-faint);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+  white-space: nowrap;
+}
+
+.lat-statusline .lat-row {
+  gap: var(--lat-space-2);
+}
+
+.lat-statusline > span + span:not(.grow) {
+  position: relative;
+}
+
+.lat-statusline > span + span:not(.grow)::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: calc(var(--lat-space-5) / -2);
+  width: 1px;
+  height: 10px;
+  margin-top: -5px;
+  background: var(--lat-hairline-strong);
+}
+
+.lat-statusline .err {
+  color: var(--lat-red);
+}
+
+.lat-code-host {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lat-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--lat-fg) 18%, transparent);
+  border-top-color: var(--lat-progress);
+  border-radius: 50%;
+  animation: lat-spin 0.7s linear infinite;
+}
+
+.lat-spinner.small {
+  width: 11px;
+  height: 11px;
+}
+
+@keyframes lat-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.lat-grid-head .cell {
+  position: relative;
+}
+
+.lat-col-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 3;
+}
+
+.lat-col-resizer::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 3px;
+  width: 1px;
+  background: var(--lat-border);
+  transition: background var(--lat-fast) var(--lat-ease);
+}
+
+.lat-col-resizer:hover::after {
+  background: var(--lat-accent);
+}
+
+.lat-grid-row .cell.editing {
+  overflow: visible;
+  z-index: 6;
+}
+
+/* Tab icons carry the accent only on the active tab. */
+.lat-tab .lat-icon {
+  color: var(--lat-fg-faint);
+  transition: color var(--lat-fast) var(--lat-ease);
+}
+
+.lat-tab:hover .lat-icon {
+  color: var(--lat-fg-dim);
+}
+
+.lat-tab.active .lat-icon {
+  color: var(--lat-accent-strong);
+}
+
+/* The motion setting and the editor's reduced-motion flag both stop animation. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+body.vscode-reduce-motion *,
+body.vscode-reduce-motion *::before,
+body.vscode-reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* Tooltip layer (packages/ui/src/tooltip.ts): one element, positioned in
+   viewport coordinates, so it is never clipped by a scrolling grid. */
+.lat-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9000;
+  display: flex;
+  align-items: center;
+  gap: var(--lat-space-3);
+  max-width: 340px;
+  padding: 4px var(--lat-space-4);
+  border: 1px solid var(--lat-border-strong);
+  border-radius: var(--lat-radius-sm);
+  background: var(--lat-bg-raised);
+  box-shadow: var(--lat-shadow-2);
+  color: var(--lat-fg);
+  font-family: var(--lat-font);
+  font-size: var(--lat-meta-size);
+  line-height: 1.45;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--lat-fast) var(--lat-ease);
+}
+
+.lat-tooltip.on {
+  opacity: 1;
+}
+
+.lat-tooltip::after {
+  position: absolute;
+  left: var(--lat-tip-arrow, 16px);
+  width: 7px;
+  height: 7px;
+  margin-left: -4px;
+  background: var(--lat-bg-raised);
+  border: 1px solid var(--lat-border-strong);
+  content: '';
+  transform: rotate(45deg);
+}
+
+.lat-tooltip[data-placement='top']::after {
+  bottom: -4px;
+  border-top: none;
+  border-left: none;
+}
+
+.lat-tooltip[data-placement='bottom']::after {
+  top: -4px;
+  border-bottom: none;
+  border-right: none;
+}
+
+.lat-tooltip kbd {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid var(--lat-hairline-strong);
+  border-radius: var(--lat-radius-xs);
+  background: var(--lat-surface-1);
+  color: var(--lat-fg-dim);
+  font-family: var(--lat-mono);
+  font-size: var(--lat-mono-meta);
+  line-height: 16px;
+}
+
+/* Boot gate (packages/ui/src/boot.ts): the first visible frame is the styled,
+   laid-out one. The splash is rendered outside .lat-app and stays visible. */
+body:not([data-booted='true']) .lat-app {
+  visibility: hidden;
+}
+
+/* Boot splash: shared, because both webviews render it before the app mounts. */
+.lat-splash {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 100vh;
+  color: var(--lat-fg-dim);
+  font-size: var(--lat-ui-size);
+}
