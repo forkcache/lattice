@@ -1,0 +1,266 @@
+:root {
+  accent-color: var(--lat-accent);
+
+  /* Host-controlled values: fonts, sizes and colours come from the editor
+     settings and the active theme; fallbacks cover rendering outside it. */
+  --lat-font: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+  --lat-font-weight: var(--vscode-font-weight, 400);
+  --lat-mono: var(--vscode-editor-font-family, 'SF Mono', ui-monospace, Menlo, monospace);
+  --lat-base-size: var(--vscode-font-size, 13px);
+
+  /* Appearance settings rewrite these from the extension host; see applyUiConfig. */
+  --lat-type-scale: 1;
+  --lat-radius: 6px;
+  --lat-radius-xs: calc(var(--lat-radius) * 0.5);
+  --lat-radius-sm: calc(var(--lat-radius) * 0.8);
+  --lat-radius-lg: calc(var(--lat-radius) * 1.4);
+  --lat-radius-xl: calc(var(--lat-radius) * 2);
+  --lat-radius-pill: 999px;
+  --lat-fast: 120ms;
+  --lat-med: 180ms;
+  --lat-slow: 280ms;
+  --lat-ease: cubic-bezier(0.2, 0.6, 0.2, 1);
+  --lat-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --lat-zebra-bg: transparent;
+  --lat-value-font: var(--lat-mono);
+
+  /* Type roles. Sizes scale with the appearance typeScale setting. */
+  --lat-ui-size: calc(12.5px * var(--lat-type-scale));
+  --lat-body-size: calc(12.5px * var(--lat-type-scale));
+  --lat-meta-size: calc(11px * var(--lat-type-scale));
+  --lat-label-size: calc(10.5px * var(--lat-type-scale));
+  --lat-label-track: 0.07em;
+  --lat-title-size: calc(13.5px * var(--lat-type-scale));
+  --lat-display-size: calc(15px * var(--lat-type-scale));
+  --lat-code-size: calc(var(--vscode-editor-font-size, 12.5px) * var(--lat-type-scale));
+  --lat-mono-size: calc(var(--lat-code-size) * 0.94);
+  --lat-mono-meta: calc(var(--lat-code-size) * 0.86);
+  --lat-leading: 1.5;
+
+  /* Spacing: an 8px base with 2/4/6/8/12/16/24/32 steps. */
+  --lat-space-0: 0px;
+  --lat-space-1: 2px;
+  --lat-space-2: 4px;
+  --lat-space-3: 6px;
+  --lat-space-4: 8px;
+  --lat-space-5: 12px;
+  --lat-space-6: 16px;
+  --lat-space-7: 24px;
+  --lat-space-8: 32px;
+
+  /* Rhythm. Row and toolbar heights follow the density setting. */
+  --lat-row: 26px;
+  --lat-row-tall: 30px;
+  --lat-toolbar: 38px;
+  --lat-header: 46px;
+  --lat-tabstrip: 36px;
+  --lat-status: 24px;
+
+  /* ---- 12-step scale ----------------------------------------------
+     Steps follow the Radix mapping: 1–2 app surfaces, 3–5 component
+     backgrounds, 6–8 borders and rings, 9–10 solid accents, 11–12 text.
+     Every step is derived from the theme so all themes stay correct. */
+  --lat-scale-1: var(--lat-bg);
+  --lat-scale-2: var(--lat-bg-side);
+  --lat-scale-3: color-mix(in srgb, #000 8%, var(--lat-bg));
+  --lat-scale-4: color-mix(in srgb, var(--lat-fg) 7%, var(--lat-bg));
+  --lat-scale-5: color-mix(in srgb, var(--lat-fg) 11%, var(--lat-bg));
+  --lat-scale-6: color-mix(in srgb, var(--lat-fg) 9%, transparent);
+  --lat-scale-7: color-mix(in srgb, var(--lat-fg) 16%, transparent);
+  --lat-scale-8: color-mix(in srgb, var(--lat-fg) 26%, transparent);
+  --lat-scale-9: var(--vscode-focusBorder, #0078d4);
+  --lat-scale-10: var(--vscode-button-hoverBackground, #026ec1);
+  --lat-scale-11: var(--vscode-descriptionForeground, #9d9d9d);
+  --lat-scale-12: var(--vscode-foreground, #cccccc);
+
+  --lat-bg: var(--vscode-editor-background, #1f1f1f);
+  --lat-bg-side: var(--vscode-sideBar-background, #181818);
+  --lat-bg-panel: var(--vscode-panel-background, var(--vscode-editor-background, #1f1f1f));
+  --lat-bg-raised: var(--vscode-editorWidget-background, #252526);
+  --lat-bg-input: var(--vscode-input-background, #313131);
+
+  --lat-fg: var(--vscode-foreground, #cccccc);
+  --lat-fg-dim: var(--vscode-descriptionForeground, #9d9d9d);
+  --lat-fg-faint: var(--vscode-disabledForeground, #6e7681);
+  --lat-icon-fg: var(--vscode-icon-foreground, var(--lat-fg-dim));
+  --lat-placeholder: var(--vscode-input-placeholderForeground, var(--lat-fg-faint));
+
+  --lat-bg-hover: var(--vscode-list-hoverBackground, color-mix(in srgb, var(--lat-fg) 6%, transparent));
+  --lat-bg-hover-strong: color-mix(in srgb, var(--lat-fg) 10%, transparent);
+  --lat-bg-selected: var(--vscode-list-activeSelectionBackground, #04395e);
+  --lat-bg-selected-inactive: var(--vscode-list-inactiveSelectionBackground, #37373d);
+  --lat-fg-selected: var(--vscode-list-activeSelectionForeground, #ffffff);
+
+  --lat-border: var(
+    --vscode-panel-border,
+    var(--vscode-widget-border, color-mix(in srgb, var(--lat-fg) 12%, transparent))
+  );
+  --lat-border-strong: var(--vscode-input-border, color-mix(in srgb, var(--lat-fg) 22%, transparent));
+
+  --lat-accent: var(--vscode-focusBorder, #0078d4);
+  --lat-accent-bg: var(--vscode-button-background, #0078d4);
+  --lat-accent-bg-hover: var(--vscode-button-hoverBackground, #026ec1);
+  --lat-accent-fg: var(--vscode-button-foreground, #ffffff);
+  --lat-accent-soft: color-mix(in srgb, var(--lat-accent) 14%, transparent);
+  --lat-accent-softer: color-mix(in srgb, var(--lat-accent) 8%, transparent);
+  --lat-accent-line: color-mix(in srgb, var(--lat-accent) 45%, transparent);
+  --lat-accent-strong: color-mix(in srgb, var(--lat-accent) 70%, var(--lat-fg));
+  /* Dark rim that keeps a filled accent surface from bleeding into the background. */
+  --lat-accent-edge: color-mix(in srgb, #000000 18%, var(--lat-accent-bg));
+
+  --lat-secondary-bg: var(--vscode-button-secondaryBackground, #3a3d41);
+  --lat-secondary-fg: var(--vscode-button-secondaryForeground, #cccccc);
+
+  --lat-green: var(--vscode-gitDecoration-addedResourceForeground, #89d185);
+  --lat-red: var(--vscode-errorForeground, #f48771);
+  --lat-yellow: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d);
+  --lat-blue: var(--vscode-symbolIcon-functionForeground, #569cd6);
+  --lat-purple: var(--vscode-symbolIcon-classForeground, #c586c0);
+  --lat-cyan: var(--vscode-symbolIcon-variableForeground, #4ec9b0);
+  --lat-orange: var(--vscode-symbolIcon-numberForeground, #ce9178);
+  --lat-amber: #d7a94e;
+  --lat-teal: #3fbfa0;
+  --lat-rose: #d8798f;
+  --lat-indigo: #8b9cf5;
+  --lat-lime: #8fca7a;
+
+  /* Connection kinds and key types keep one colour each, like file icons. */
+  --lat-kind-postgres: var(--lat-blue);
+  --lat-kind-redis: #e07a5f;
+  --lat-type-string: #6aa6f8;
+  --lat-type-hash: #d98c7a;
+  --lat-type-list: #5fbfa0;
+  --lat-type-set: #b07ad4;
+  --lat-type-zset: #e0b45f;
+  --lat-type-stream: #4fc0c9;
+
+  --lat-add-edge: color-mix(in srgb, var(--lat-green) 65%, transparent);
+  --lat-del-edge: color-mix(in srgb, var(--lat-red) 65%, transparent);
+  --lat-add-bg: color-mix(in srgb, #3fb950 15%, transparent);
+  --lat-del-bg: color-mix(in srgb, #f85149 15%, transparent);
+  --lat-add-word: color-mix(in srgb, #3fb950 30%, transparent);
+  --lat-del-word: color-mix(in srgb, #f85149 30%, transparent);
+
+  /* ---- Elevation ---------------------------------------------------
+     Sunken < default < raised < overlay. In dark themes a higher surface
+     reads lighter; both raised and overlay pair with a shadow. */
+  --lat-hairline: color-mix(in srgb, var(--lat-fg) 8%, transparent);
+  --lat-hairline-strong: color-mix(in srgb, var(--lat-fg) 14%, transparent);
+  --lat-sunken: var(--lat-scale-3);
+  --lat-surface-1: color-mix(in srgb, var(--lat-fg) 3%, var(--lat-bg));
+  --lat-surface-2: color-mix(in srgb, var(--lat-fg) 6%, var(--lat-bg));
+  --lat-surface-3: color-mix(in srgb, var(--lat-fg) 9%, var(--lat-bg));
+  --lat-raised: var(--lat-bg-raised);
+  --lat-overlay: var(--lat-bg-raised);
+  --lat-row-stripe: color-mix(in srgb, var(--lat-fg) 2.5%, transparent);
+  --lat-shadow-1: 0 1px 1px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.1);
+  --lat-shadow-2: 0 8px 28px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.18);
+  --lat-inset-highlight: inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent);
+  --lat-tab-active-bg: var(--lat-bg-raised);
+  --lat-graph-node-bg: var(--lat-bg);
+
+  /* A faint accent wash on the chrome that leaves content untinted. */
+  --lat-chrome: color-mix(in srgb, var(--lat-accent) 5%, var(--lat-bg-side));
+  --lat-chrome-gradient: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--lat-accent) 7%, var(--lat-bg-side)),
+    var(--lat-bg-side)
+  );
+
+  --lat-shadow: var(--vscode-widget-shadow, 0 1px 2px rgba(0, 0, 0, 0.16), 0 4px 12px rgba(0, 0, 0, 0.18));
+  --lat-shadow-pop: 0 2px 6px rgba(0, 0, 0, 0.24), 0 16px 40px rgba(0, 0, 0, 0.32);
+
+  --lat-selection: var(--vscode-editor-selectionBackground, var(--lat-accent-soft));
+  --lat-scrollbar: var(
+    --vscode-scrollbarSlider-background,
+    color-mix(in srgb, var(--lat-fg) 16%, transparent)
+  );
+  --lat-scrollbar-hover: var(
+    --vscode-scrollbarSlider-hoverBackground,
+    color-mix(in srgb, var(--lat-fg) 26%, transparent)
+  );
+  --lat-scrollbar-active: var(
+    --vscode-scrollbarSlider-activeBackground,
+    color-mix(in srgb, var(--lat-fg) 34%, transparent)
+  );
+
+  --lat-menu-bg: var(--vscode-menu-background, var(--lat-bg-raised));
+  --lat-menu-fg: var(--vscode-menu-foreground, var(--lat-fg));
+  --lat-menu-border: var(--vscode-menu-border, var(--lat-border));
+  --lat-menu-select-bg: var(--vscode-menu-selectionBackground, var(--lat-accent-soft));
+  --lat-menu-select-fg: var(--vscode-menu-selectionForeground, var(--lat-fg));
+
+  --lat-progress: var(--vscode-progressBar-background, var(--lat-accent));
+
+  --lat-sql-keyword: #569cd6;
+  --lat-sql-string: #ce9178;
+  --lat-sql-number: #b5cea8;
+  --lat-sql-comment: #6a9955;
+  --lat-sql-function: #dcdcaa;
+  --lat-sql-type: #4ec9b0;
+  --lat-sql-property: #9cdcfe;
+  --lat-sql-operator: #d4d4d4;
+
+  /* Lanes stay saturated enough to separate branches, but the graph is read
+     as a thread: 8 hues, evenly spaced, all legible on the theme background. */
+  --lat-lane-1: #5b9df9;
+  --lat-lane-2: #b87ad4;
+  --lat-lane-3: #3fbfa0;
+  --lat-lane-4: #d7a94e;
+  --lat-lane-5: #e07a5f;
+  --lat-lane-6: #7fb3e8;
+  --lat-lane-7: #8fca7a;
+  --lat-lane-8: #d8798f;
+}
+
+body.vscode-dark,
+body.vscode-high-contrast {
+  color-scheme: dark;
+}
+
+body.vscode-light,
+body.vscode-high-contrast-light {
+  color-scheme: light;
+}
+
+body.vscode-light {
+  --lat-scale-3: color-mix(in srgb, #000 4%, var(--lat-bg));
+  /* The theme's disabled grey is too low-contrast for meta text on white. */
+  --lat-fg-faint: #8a8a8a;
+  --lat-sql-keyword: #0000ff;
+  --lat-sql-string: #a31515;
+  --lat-sql-number: #098658;
+  --lat-sql-comment: #008000;
+  --lat-sql-function: #795e26;
+  --lat-sql-type: #267f99;
+  --lat-sql-property: #001080;
+  --lat-sql-operator: #000000;
+  --lat-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.05), 0 3px 8px rgba(0, 0, 0, 0.07);
+  --lat-shadow-2: 0 3px 8px rgba(0, 0, 0, 0.08), 0 18px 44px rgba(0, 0, 0, 0.14);
+  --lat-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 12px rgba(0, 0, 0, 0.08);
+  --lat-shadow-pop: 0 2px 6px rgba(0, 0, 0, 0.1), 0 16px 40px rgba(0, 0, 0, 0.14);
+  --lat-add-bg: rgba(56, 158, 13, 0.09);
+  --lat-del-bg: rgba(211, 47, 47, 0.09);
+  --lat-add-word: rgba(56, 158, 13, 0.16);
+  --lat-del-word: rgba(211, 47, 47, 0.16);
+  --lat-lane-1: #2f74d0;
+  --lat-lane-2: #8b46a8;
+  --lat-lane-3: #138a70;
+  --lat-lane-4: #9a6f12;
+  --lat-lane-5: #c04a2c;
+  --lat-lane-6: #3f7fb8;
+  --lat-lane-7: #4f8f3a;
+  --lat-lane-8: #a83a55;
+  --lat-chrome-gradient: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--lat-accent) 3%, var(--lat-bg-side)),
+    var(--lat-bg-side)
+  );
+}
+
+body.vscode-high-contrast,
+body.vscode-high-contrast-light {
+  --lat-border: var(--vscode-contrastBorder, #ffffff);
+  --lat-border-strong: var(--vscode-contrastBorder, #ffffff);
+  --lat-accent-soft: var(--vscode-contrastActiveBorder, #ffbf47);
+}
