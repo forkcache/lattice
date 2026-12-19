@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Verify tag matches manifest versions
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+          for manifest in packages/ui/package.json packages/protocol/package.json extensions/git/package.json extensions/db/package.json; do
+            manifest_version=$(node -p "require('./$manifest').version")
+            if [ "$manifest_version" != "$version" ]; then
+              echo "::error::$manifest is $manifest_version, expected $version"
+              exit 1
+            fi
+          done
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run verify
+      - run: npm run test:integration
+      - run: npm run release:zip
+      - name: Generate checksums
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          cd dist
+          sha256sum "lattice-$version.zip" "lattice-git-$version.vsix" "lattice-db-$version.vsix" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Generate release notes
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          node tools/release-notes.mjs "$version" > dist/release-notes.md
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Lattice $version" \
+            --notes-file dist/release-notes.md \
+            --draft \
+            --verify-tag
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          gh release upload "$GITHUB_REF_NAME" \
+            "dist/lattice-$version.zip" \
+            "dist/lattice-git-$version.vsix" \
+            "dist/lattice-db-$version.vsix" \
+            "dist/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest --verify-tag

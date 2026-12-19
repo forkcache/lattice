@@ -31,6 +31,7 @@
     "format:check": "prettier --check \"**/*.{ts,tsx,mts,cjs,mjs,css,html,json,md,yml}\" --ignore-path .gitignore",
     "verify": "npm run typecheck && npm run test",
     "release:zip": "bash tools/make-release.sh",
+    "release:notes": "node tools/release-notes.mjs",
     "bump": "node tools/bump-version.mjs"
   },
   "overrides": {
