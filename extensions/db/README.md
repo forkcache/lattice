@@ -15,7 +15,7 @@ A focused database tool window for VS Code and Cursor for PostgreSQL and Redis: 
 Install the extension from the release archive:
 
 ```bash
-cursor --install-extension lattice-db-0.20.0.vsix
+cursor --install-extension lattice-db-0.20.1.vsix
 ```
 
 Use `code --install-extension` for VS Code. Reload the window, then run **Lattice Database: Open Database Tool Window** (`⌘⌥D` on macOS, `Ctrl+Alt+D` elsewhere).
@@ -46,7 +46,7 @@ Nothing is written to the other clients' files. Profiles that already exist (sam
 Install the new VSIX over the existing version and reload the window; profiles and settings are preserved:
 
 ```bash
-cursor --install-extension lattice-db-0.20.0.vsix --force
+cursor --install-extension lattice-db-0.20.1.vsix --force
 ```
 
 VS Code uses `code --install-extension`. Sideloaded extensions do not update automatically.

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-19
+
+### Changed
+
+- Repository maintenance release with commit-history and release-tooling updates; no user-facing extension changes.
+
 ## [0.20.0] - 2026-12-19
 
 ### Added
