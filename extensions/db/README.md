@@ -12,7 +12,7 @@ A focused database tool window for VS Code and Cursor for PostgreSQL and Redis: 
 
 ## Install
 
-In Cursor, install **Lattice Database** from the Extensions view. In VS Code, use **Install from VSIX...** with `lattice-db-0.21.0.vsix` from [GitHub Releases](https://github.com/mustafaulker/lattice/releases/latest).
+In Cursor, install **Lattice Database** from the Extensions view. In VS Code, use **Install from VSIX...** with `lattice-db-0.21.1.vsix` from [GitHub Releases](https://github.com/mustafaulker/lattice/releases/latest).
 
 Run **Lattice Database: Open Database Tool Window** (`⌘⌥D` on macOS, `Ctrl+Alt+D` elsewhere).
 

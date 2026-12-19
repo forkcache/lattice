@@ -3,7 +3,7 @@
   "displayName": "Lattice Database",
   "description": "A focused database tool window for VS Code and Cursor, for PostgreSQL and Redis: catalog browser, SQL console, inline editing and key inspection.",
   "icon": "media/icon.png",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "publisher": "lattice",
   "license": "MIT",
   "homepage": "https://github.com/mustafaulker/lattice/blob/main/extensions/db/README.md",
