@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import { quoteIdent, splitSqlStatements, statementAtOffset } from './sql';
+
+describe('splitSqlStatements', () => {
+  it('splits simple statements and trims the terminator', () => {
+    const result = splitSqlStatements('SELECT 1;\nSELECT 2;\n');
+    expect(result).toHaveLength(2);
+    expect(result[0]!.text).toBe('SELECT 1');
+    expect(result[1]!.text).toBe('SELECT 2');
+  });
+
+  it('ignores semicolons in strings, identifiers and comments', () => {
+    const sql = `SELECT 'a;b' AS "x;y"; -- a ; comment
+SELECT 2 /* block ; comment */;`;
+    const result = splitSqlStatements(sql);
+    expect(result.map((s) => s.text)).toEqual([
+      `SELECT 'a;b' AS "x;y"`,
+      '-- a ; comment\nSELECT 2 /* block ; comment */',
+    ]);
+  });
+
+  it('handles escaped quotes in standard and E strings', () => {
+    const result = splitSqlStatements(`SELECT 'it''s; ok'; SELECT E'a\\';b'; SELECT 3;`);
+    expect(result).toHaveLength(3);
+    expect(result[1]!.text).toBe(`SELECT E'a\\';b'`);
+  });
+
+  it('keeps dollar-quoted function bodies intact', () => {
+    const sql = `CREATE FUNCTION f() RETURNS void AS $$
+BEGIN
+  RAISE NOTICE ';';
+END;
+$$ LANGUAGE plpgsql;
+SELECT 1;`;
+    const result = splitSqlStatements(sql);
+    expect(result).toHaveLength(2);
+    expect(result[0]!.text).toContain("RAISE NOTICE ';';");
+    expect(result[0]!.text).toContain('$$ LANGUAGE plpgsql');
+  });
+
+  it('supports nested block comments', () => {
+    const result = splitSqlStatements('/* outer /* inner ; */ still ; */ SELECT 1; -- tail');
+    expect(result).toHaveLength(1);
+    expect(result[0]!.text).toContain('SELECT 1');
+  });
+
+  it('drops comment-only fragments and returns offsets', () => {
+    const sql = '-- only a comment\nSELECT 42; -- trailing';
+    const result = splitSqlStatements(sql);
+    expect(result).toHaveLength(1);
+    expect(result[0]!.start).toBe(0);
+    expect(result[0]!.end).toBe(sql.indexOf(';'));
+  });
+});
+
+describe('statementAtOffset', () => {
+  it('finds the statement containing the cursor', () => {
+    const sql = 'SELECT 1;\n\nSELECT 2;\nSELECT 3;';
+    expect(statementAtOffset(sql, 3)!.text).toBe('SELECT 1');
+    expect(statementAtOffset(sql, sql.indexOf('SELECT 2'))!.text).toBe('SELECT 2');
+    expect(statementAtOffset(sql, sql.length)!.text).toBe('SELECT 3');
+  });
+});
+
+describe('quoteIdent', () => {
+  it('quotes and escapes identifiers', () => {
+    expect(quoteIdent('public')).toBe('"public"');
+    expect(quoteIdent('weird"name')).toBe('"weird""name"');
+  });
+});
