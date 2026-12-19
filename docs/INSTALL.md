@@ -15,8 +15,8 @@ No Node.js runtime is required; both extensions are self-contained bundles.
 Download `lattice-<version>.zip` or the individual VSIX files from [GitHub Releases](https://github.com/mustafaulker/lattice/releases/latest), verify them against `SHA256SUMS`, then install both VSIX files:
 
 ```bash
-cursor --install-extension lattice-git-0.20.1.vsix
-cursor --install-extension lattice-db-0.20.1.vsix
+cursor --install-extension lattice-git-0.21.0.vsix
+cursor --install-extension lattice-db-0.21.0.vsix
 ```
 
 Use `code --install-extension` for VS Code, or choose **Install from VSIX...** from the Extensions view. Reload the window with **Developer: Reload Window**.
@@ -46,7 +46,7 @@ The import command copies profiles from another client without modifying that cl
 ## Update and uninstall
 
 ```bash
-cursor --install-extension lattice-git-0.20.1.vsix --force
+cursor --install-extension lattice-git-0.21.0.vsix --force
 cursor --uninstall-extension lattice.lattice-git
 cursor --uninstall-extension lattice.lattice-db
 ```

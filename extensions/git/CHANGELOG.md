@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-19
+
+### Added
+
+- Add project rules and automated releases.
+
 ## [0.20.1] - 2026-12-19
 
 ### Changed

@@ -18,7 +18,7 @@ A focused Git tool window for VS Code and Cursor: commit graph, staging, diffs, 
 Install the extension from the release archive:
 
 ```bash
-cursor --install-extension lattice-git-0.20.1.vsix
+cursor --install-extension lattice-git-0.21.0.vsix
 ```
 
 Use `code --install-extension` for VS Code. Reload the window, then run **Lattice Git: Open Git Tool Window** from the Command Palette (`⌘⌥G` on macOS, `Ctrl+Alt+G` elsewhere).
@@ -34,7 +34,7 @@ Use `code --install-extension` for VS Code. Reload the window, then run **Lattic
 Install the new VSIX over the existing version and reload the window; profiles and settings are preserved:
 
 ```bash
-cursor --install-extension lattice-git-0.20.1.vsix --force
+cursor --install-extension lattice-git-0.21.0.vsix --force
 ```
 
 VS Code uses `code --install-extension`. Sideloaded extensions do not update automatically.
