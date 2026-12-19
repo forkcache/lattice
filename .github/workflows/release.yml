@@ -26,6 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      skip: ${{ steps.prepare.outputs.skip }}
+      version: ${{ steps.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,3 +141,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.prepare.outputs.tag }}
         run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest --verify-tag
+
+  # Starts a separate run, so a publish waiting for approval never blocks the next release.
+  open-vsx:
+    needs: release
+    if: needs.release.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Request Open VSX publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: gh workflow run publish-open-vsx.yml --repo "$GITHUB_REPOSITORY" --ref main -f version="$VERSION"
