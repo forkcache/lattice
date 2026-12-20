@@ -5,9 +5,9 @@ Lattice is an npm workspace with two VS Code extensions. Setup, commands, PR tit
 ## Layout
 
 - `extensions/git`: Lattice Git
-- `extensions/db`: Lattice Database
-- `packages/protocol`: shared RPC contracts, diff and patch builders, SQL helpers, graph layout
-- `packages/ui`: shared React components, editor wrapper and themes
+- `extensions/db`: Lattice Database; each database implements `src/services.ts`
+- `packages/protocol`: shared RPC contracts, diff and patch builders, SQL dialects, graph layout
+- `packages/ui`: shared React components, charts, editor wrapper and themes
 - `tools`: build, packaging, smoke test and release scripts
 
 Both extensions are self-contained bundles without runtime `node_modules` and share one version.
@@ -23,4 +23,5 @@ Both extensions are self-contained bundles without runtime `node_modules` and sh
 - Never commit secrets or real connection details. Passwords belong in SecretStorage.
 - Run tests only against local PostgreSQL and Redis containers, never a shared or production database.
 - Keep both extensions compatible with VS Code 1.96.
-- Follow existing patterns and tests. Write code comments, docs, commits and pull requests in English, and keep them short.
+- Never lose user data. Write tests only for data loss, wrong targets and releases.
+- Follow existing patterns. Write code comments, docs, commits and pull requests in English, and keep them short.

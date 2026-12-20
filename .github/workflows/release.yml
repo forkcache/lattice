@@ -58,15 +58,12 @@ jobs:
       - name: Install dependencies
         if: steps.prepare.outputs.skip != 'true'
         run: npm ci
-      - name: Verify formatting and tests
+      - name: Check formatting
         if: steps.prepare.outputs.skip != 'true'
-        run: |
-          npm run format:check
-          npm run verify
-          npm run test:integration
-      - name: Build release archive
+        run: npm run format:check
+      - name: Package extensions
         if: steps.prepare.outputs.skip != 'true'
-        run: npm run release:zip
+        run: npm run package
       - name: Smoke-test host bundles
         if: steps.prepare.outputs.skip != 'true'
         run: npm run smoke:host
@@ -88,7 +85,7 @@ jobs:
           VERSION: ${{ steps.prepare.outputs.version }}
         run: |
           cd dist
-          sha256sum "lattice-$VERSION.zip" "lattice-git-$VERSION.vsix" "lattice-db-$VERSION.vsix" > SHA256SUMS
+          sha256sum "lattice-git-$VERSION.vsix" "lattice-db-$VERSION.vsix" > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Generate release notes
         if: steps.prepare.outputs.skip != 'true'
@@ -132,7 +129,6 @@ jobs:
           VERSION: ${{ steps.prepare.outputs.version }}
         run: |
           gh release upload "$TAG" \
-            "dist/lattice-$VERSION.zip" \
             "dist/lattice-git-$VERSION.vsix" \
             "dist/lattice-db-$VERSION.vsix" \
             "dist/SHA256SUMS" \

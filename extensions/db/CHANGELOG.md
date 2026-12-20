@@ -4,6 +4,26 @@ Notable changes to Lattice Database, following [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+### Added
+
+- SQLite support.
+- Review of row changes before saving.
+- Charts and column summaries.
+- Import from files, addresses and pasted text.
+
+### Changed
+
+- New icon, better support for light, high contrast and Cursor themes.
+- Simpler connection form and import.
+- Faster diagram and Redis key browser.
+- Restore tabs, queries and unsaved changes after a restart.
+
+### Fixed
+
+- Prevent data loss when editing rows and Redis values.
+- Keep settings and transactions inside their console.
+- Split SQL scripts correctly.
+
 ## [0.22.3] - 2026-12-19
 
 ### Changed

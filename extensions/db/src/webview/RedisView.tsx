@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { GROUP_COLORS, type RedisEdit } from '@lattice/protocol';
+import { GROUP_COLORS, type RedisEdit, type TextDraft, plural } from '@lattice/protocol';
 import {
   Button,
   ContextMenu,
@@ -8,14 +8,19 @@ import {
   IconButton,
   Loading,
   SearchInput,
+  SegmentBar,
   TextInput,
   toggleValue,
+  uiMetrics,
   useNarrowPanel,
   usePersistentState,
+  VirtualList,
   type MenuEntry,
 } from '@lattice/ui/core';
-import type { RedisTab } from './store';
-import { useDb } from './store';
+import { formatJson } from './json';
+import { useDb, type RedisTab } from './store';
+import { applyTextEdit } from './textEdit';
+import { buildKeyTree, visibleRows, type KeyRow } from './keyTree';
 
 /** A stable swatch per key prefix, from the palette the sidebar groups share. */
 function groupColor(prefix: string): string {
@@ -25,47 +30,67 @@ function groupColor(prefix: string): string {
 }
 
 export function RedisView({ tab }: { tab: RedisTab }) {
-  const [stringValue, setStringValue] = useState('');
+  const [asJson, setAsJson] = usePersistentState('lattice.db.redisJson', false);
   const [newKey, setNewKey] = useState<string | null>(null);
   const [separator, setSeparator] = usePersistentState('lattice.db.redisGroupSeparator', ':');
   const [expanded, setExpanded] = usePersistentState<string[]>('lattice.db.redisExpanded', []);
-  // Filtering a million scanned keys per keystroke stutters; settle first.
-  const [containsInput, setContainsInput] = useState('');
-  const contains = useDelayedValue(containsInput, 150);
   const [ttlFilter, setTtlFilter] = useState<'any' | 'expiring' | 'persistent'>('any');
   const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
   const value = tab.value;
   const { ref: panesRef, narrow } = useNarrowPanel();
 
   useEffect(() => {
-    setStringValue(value?.data.kind === 'string' ? value.data.value : '');
     setNewKey(null);
-  }, [value?.key, value?.data]);
+  }, [tab.selectedKey]);
 
   const selected = tab.selectedKey;
   const visible = useMemo(() => {
-    const needle = contains.trim().toLowerCase();
     return tab.keys.filter((key) => {
-      if (needle && !key.key.toLowerCase().includes(needle)) return false;
       if (ttlFilter === 'expiring' && key.ttl < 0) return false;
       if (ttlFilter === 'persistent' && key.ttl >= 0) return false;
       return true;
     });
-  }, [tab.keys, contains, ttlFilter]);
+  }, [tab.keys, ttlFilter]);
   // Keys become a tree on the separator: folders first, leaves only when the
   // branch is opened, so a million-key database does not dump every key.
   const tree = useMemo(() => buildKeyTree(visible, separator), [visible, separator]);
   // While a filter is active every branch opens, otherwise a match could hide
   // inside a collapsed folder and the list would look empty.
-  const forceOpen = contains.trim().length > 0 || ttlFilter !== 'any';
+  const forceOpen = tab.filter !== '*' || ttlFilter !== 'any';
+  const rows = useMemo(() => {
+    const open = new Set(expanded);
+    return visibleRows(tree, separator, (path) => forceOpen || open.has(path));
+  }, [tree, separator, expanded, forceOpen]);
+  const types = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const key of tab.keys) counts.set(key.type, (counts.get(key.type) ?? 0) + 1);
+    return [...counts]
+      .sort(([, a], [, b]) => b - a)
+      .map(([name, count]) => ({
+        name,
+        value: count,
+        color: `var(--lat-type-${name}, var(--lat-fg-faint))`,
+      }));
+  }, [tab.keys]);
   const toggleBranch = (path: string) => setExpanded((all) => toggleValue(all, path));
-  const edit = (change: RedisEdit) => void useDb.getState().redisEdit(tab.id, change);
+  const edit = (change: RedisEdit) => useDb.getState().redisEdit(tab.id, change);
+  const remove = async (name: string, change: RedisEdit) => {
+    const short = name.length > 60 ? `${name.slice(0, 60)}…` : name;
+    if (await useDb.getState().confirm(`Remove “${short}”?`, '', 'Remove')) await edit(change);
+  };
+  const string = value?.data.kind === 'string' ? (tab.draft?.text ?? value.data.value) : '';
+  const json = useMemo(() => formatJson(string), [string]);
+  const lockedReason = value?.truncated
+    ? 'Only a part of this value is loaded, so it cannot be edited here.'
+    : value?.binary
+      ? 'This value is binary; editing it as text would corrupt it.'
+      : undefined;
   const applyTtl = () => {
     const draft = tab.ttlDraft.trim();
     if (!draft) return;
     const ttl = Number(draft);
     if (!Number.isFinite(ttl) || ttl < 0) {
-      useDb.getState().toast('warning', 'Enter a TTL in seconds, or use Persist.');
+      useDb.getState().toast('warning', 'Enter the seconds until the key expires.');
       return;
     }
     void useDb.getState().redisSetTtl(tab.id, Math.floor(ttl));
@@ -76,96 +101,55 @@ export function RedisView({ tab }: { tab: RedisTab }) {
       <div className="db-redis-keys">
         <div className="db-redis-filter">
           <SearchInput
-            value={tab.filter === '*' ? '' : tab.filter}
-            onChange={(filter) => useDb.getState().setRedisFilter(tab.id, filter || '*')}
-            placeholder="MATCH pattern, e.g. svc:*:cache"
+            value={filterText(tab.filter)}
+            onChange={(text) => useDb.getState().setRedisFilter(tab.id, filterPattern(text))}
+            placeholder="Find keys; * and ? work too"
+          />
+          <IconButton
+            icon="refresh"
+            label="Scan again"
+            disabled={tab.loading}
+            onClick={() => void useDb.getState().redisLoad(tab.id, true)}
           />
         </div>
-        <div className="db-redis-typebar">
-          <div className="db-redis-typebar-row">
-            <select
-              className="lat-select"
-              value={tab.typeFilter}
-              title="Only keys of this type"
-              onChange={(event) => useDb.getState().setRedisType(tab.id, event.target.value)}
-            >
-              <option value="">All types</option>
-              <option value="string">string</option>
-              <option value="hash">hash</option>
-              <option value="list">list</option>
-              <option value="set">set</option>
-              <option value="zset">zset</option>
-              <option value="stream">stream</option>
-            </select>
-            <select
-              className="lat-select"
-              value={ttlFilter}
-              title="Only keys with or without an expiry"
-              onChange={(event) => setTtlFilter(event.target.value as 'any' | 'expiring' | 'persistent')}
-            >
-              <option value="any">Any TTL</option>
-              <option value="expiring">Expiring</option>
-              <option value="persistent">Persistent</option>
-            </select>
-            <select
-              className="lat-select db-group-sep"
-              value={separator}
-              title="Separator the key tree splits on"
-              onChange={(event) => setSeparator(event.target.value)}
-            >
-              <option value=":">Tree :</option>
-              <option value="/">Tree /</option>
-              <option value=".">Tree .</option>
-              <option value="-">Tree -</option>
-              <option value="">Flat</option>
-            </select>
-          </div>
-          <div className="db-redis-typebar-row">
-            <input
-              className="db-kv-input db-key-contains"
-              value={containsInput}
-              placeholder="Keys containing…"
-              onChange={(event) => setContainsInput(event.target.value)}
-            />
-            <button
-              type="button"
-              className="lat-btn"
-              disabled={tab.loading}
-              title="Run the scan again"
-              onClick={() => void useDb.getState().redisLoad(tab.id, true)}
-            >
-              {tab.loading ? 'Scanning…' : 'Scan'}
-            </button>
-            <button
-              type="button"
-              className="lat-btn"
-              disabled={tab.filter.trim() === '' || tab.filter.trim() === '*' || tab.dbSearch?.loading}
-              title="Run this MATCH pattern against every Redis database"
-              onClick={() => void useDb.getState().redisSearchAll(tab.id)}
-            >
-              <Icon name="search" size={12} /> All DBs
-            </button>
-          </div>
-          <div className="db-redis-typebar-row">
-            <span className="db-key-count">
-              {visible.length} of {tab.keys.length} keys
-            </span>
-            {(contains || ttlFilter !== 'any' || (tab.filter && tab.filter !== '*')) && (
-              <button
-                type="button"
-                className="lat-btn"
-                title="Clear the filters"
-                onClick={() => {
-                  setContainsInput('');
-                  setTtlFilter('any');
-                  useDb.getState().setRedisFilter(tab.id, '*');
-                }}
-              >
-                <Icon name="close" size={11} /> Clear
-              </button>
-            )}
-          </div>
+        <div className="db-redis-options">
+          <select
+            className="lat-select"
+            value={ttlFilter}
+            aria-label="Expiry"
+            onChange={(event) => setTtlFilter(event.target.value as typeof ttlFilter)}
+          >
+            <option value="any">Any expiry</option>
+            <option value="expiring">Will expire</option>
+            <option value="persistent">Never expires</option>
+          </select>
+          <select
+            className="lat-select"
+            value={separator}
+            aria-label="Group keys by"
+            onChange={(event) => setSeparator(event.target.value)}
+          >
+            <option value=":">Folders at “:”</option>
+            <option value="/">Folders at “/”</option>
+            <option value=".">Folders at “.”</option>
+            <option value="-">Folders at “-”</option>
+            <option value="">No folders</option>
+          </select>
+          <span className="count">
+            {visible.length < tab.keys.length && `${visible.length} of `}
+            {tab.keys.length}
+            {!tab.done && '+'} keys
+          </span>
         </div>
+        {tab.filter !== '*' && !tab.dbSearch && (
+          <button
+            type="button"
+            className="lat-link db-redis-everywhere"
+            onClick={() => void useDb.getState().redisSearchAll(tab.id)}
+          >
+            Look in every database
+          </button>
+        )}
         {tab.dbSearch && (
           <div className="db-key-search">
             <div className="db-key-search-head">
@@ -175,7 +159,7 @@ export function RedisView({ tab }: { tab: RedisTab }) {
               <span className="count">
                 {tab.dbSearch.loading
                   ? 'Searching…'
-                  : `${tab.dbSearch.hits.length} keys · ${tab.dbSearch.databasesScanned} dbs`}
+                  : `${plural(tab.dbSearch.hits.length, 'key')} · ${plural(tab.dbSearch.databasesScanned, 'database')}`}
               </span>
               <IconButton
                 icon="close"
@@ -203,7 +187,7 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                 <EmptyState
                   icon="search"
                   title="No key matches in any database"
-                  hint="The pattern is matched with SCAN, which sees only the keys it walked; try a broader one."
+                  hint="Try a broader pattern."
                 />
               )}
               {tab.dbSearch.truncated && (
@@ -212,62 +196,81 @@ export function RedisView({ tab }: { tab: RedisTab }) {
             </div>
           </div>
         )}
-        <div className="db-key-list" hidden={!!tab.dbSearch}>
-          {tree.map((node) => (
-            <KeyBranch
-              key={node.path}
-              node={node}
-              depth={0}
-              separator={separator}
-              expanded={expanded}
-              forceOpen={forceOpen}
-              onToggle={toggleBranch}
-              selected={selected}
-              onSelect={(key) => void useDb.getState().redisSelectKey(tab.id, key)}
-              onMenu={(event, key) => {
-                event.preventDefault();
-                setMenu({ x: event.clientX, y: event.clientY, entries: keyMenuEntries(tab.id, key) });
-              }}
+        {!tab.dbSearch && types.length > 0 && (
+          <div className="db-key-types">
+            <SegmentBar
+              segments={types}
+              selected={tab.typeFilter}
+              onSelect={(name) => useDb.getState().setRedisType(tab.id, tab.typeFilter === name ? '' : name)}
             />
-          ))}
-          {visible.length === 0 && !tab.loading && (
-            <EmptyState
-              icon="key"
-              title={tab.keys.length === 0 ? 'No keys in this database' : 'No key matches the filters'}
-              hint={
-                tab.keys.length === 0
-                  ? 'Create a key, or point this connection at another Redis database.'
-                  : 'The MATCH pattern and the filters apply to the keys already scanned; clear them or scan again.'
-              }
-              action={
-                <button
-                  type="button"
-                  className="lat-btn secondary"
-                  title="Scan this database again"
-                  onClick={() => void useDb.getState().redisLoad(tab.id, true)}
-                >
-                  Scan again
-                </button>
-              }
-            />
-          )}
-          {!tab.done && (
-            <button
-              type="button"
-              className="db-load-more"
-              disabled={tab.loading}
-              onClick={() => void useDb.getState().redisLoad(tab.id)}
-            >
-              {tab.loading ? 'Scanning…' : 'Load more keys'}
-            </button>
-          )}
-        </div>
+          </div>
+        )}
+        {!tab.dbSearch && (
+          <VirtualList
+            className="db-key-list"
+            items={rows}
+            rowHeight={uiMetrics().row}
+            rowKey={(row) => (row.kind === 'folder' ? `folder:${row.node.path}` : `key:${row.entry.key}`)}
+            renderRow={(row) => (
+              <KeyTreeRow
+                row={row}
+                separator={separator}
+                selected={row.kind === 'key' && row.entry.key === selected}
+                onToggle={toggleBranch}
+                onSelect={(key) => void useDb.getState().redisSelectKey(tab.id, key)}
+                onMenu={(event, key) => {
+                  event.preventDefault();
+                  setMenu({ x: event.clientX, y: event.clientY, entries: keyMenuEntries(tab.id, key) });
+                }}
+              />
+            )}
+            footer={
+              <>
+                {visible.length === 0 && !tab.loading && (
+                  <EmptyState
+                    icon="key"
+                    title={
+                      tab.filter === '*' && tab.keys.length === 0
+                        ? 'This database is empty'
+                        : 'No key matches'
+                    }
+                    hint={
+                      tab.filter === '*' && tab.keys.length === 0
+                        ? 'Pick another database on the left, or add a key in the console.'
+                        : 'Change the filter to see other keys.'
+                    }
+                    action={
+                      <button
+                        type="button"
+                        className="lat-btn secondary"
+                        title="Scan this database again"
+                        onClick={() => void useDb.getState().redisLoad(tab.id, true)}
+                      >
+                        Scan again
+                      </button>
+                    }
+                  />
+                )}
+                {!tab.done && (
+                  <button
+                    type="button"
+                    className="db-load-more"
+                    disabled={tab.loading}
+                    onClick={() => void useDb.getState().redisLoad(tab.id)}
+                  >
+                    {tab.loading ? 'Scanning…' : 'Load more keys'}
+                  </button>
+                )}
+              </>
+            }
+          />
+        )}
       </div>
 
       <div className="db-redis-value">
         {!selected ? (
-          <EmptyState icon="key" title="Select a key" hint="Its type, TTL and value will appear here." />
-        ) : tab.valueLoading ? (
+          <EmptyState icon="key" title="Select a key" />
+        ) : tab.valueLoading && !value ? (
           <Loading label="Loading key…" />
         ) : value ? (
           <>
@@ -286,12 +289,20 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                     if (event.key === 'Enter') {
                       void useDb.getState().redisRename(tab.id, value.key, newKey);
                       setNewKey(null);
-                    } else if (event.key === 'Escape') setNewKey(null);
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault();
+                      setNewKey(null);
+                    }
                   }}
                 />
               )}
               <span className={`db-redis-type ${value.type}`}>{value.type}</span>
               <span className="grow" />
+              <IconButton
+                icon="refresh"
+                label="Reload key"
+                onClick={() => void useDb.getState().redisReloadKey(tab.id)}
+              />
               <IconButton icon="edit" label="Rename key" onClick={() => setNewKey(value.key)} />
               <IconButton
                 icon="trash"
@@ -303,60 +314,78 @@ export function RedisView({ tab }: { tab: RedisTab }) {
 
             <div className="db-redis-meta">
               <span>
-                TTL
+                Expires in
                 <TextInput
                   className="db-ttl-input"
                   value={tab.ttlDraft}
-                  placeholder="no expiry"
-                  onChange={(event) =>
-                    useDb.getState().updateTab(tab.id, { ttlDraft: event.target.value } as never)
-                  }
+                  placeholder="never"
+                  aria-label="Seconds until the key expires"
+                  onChange={(event) => useDb.getState().setRedisTtlDraft(tab.id, event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') applyTtl();
                   }}
                 />
+                s
                 <button type="button" className="lat-btn" onClick={applyTtl}>
                   Set
                 </button>
                 <button
                   type="button"
                   className="lat-btn"
-                  onClick={() => {
-                    useDb.getState().updateTab(tab.id, { ttlDraft: '' } as never);
-                    void useDb.getState().redisSetTtl(tab.id, 0);
-                  }}
+                  onClick={() => void useDb.getState().redisSetTtl(tab.id, 0)}
                 >
-                  Persist
+                  Never expire
                 </button>
               </span>
               {value.memoryBytes !== undefined && <span>Memory {formatBytes(value.memoryBytes)}</span>}
               {value.encoding && <span>Encoding {value.encoding}</span>}
-              {value.truncated && <span className="db-warning">truncated</span>}
+              {value.truncated && <span className="db-warning">Only a part is loaded</span>}
             </div>
 
             <div className="db-redis-data">
               {value.data.kind === 'string' && (
                 <>
-                  <textarea
-                    className="lat-textarea db-redis-string"
-                    value={stringValue}
-                    onChange={(event) => setStringValue(event.target.value)}
-                    spellCheck={false}
-                  />
+                  {json !== null && (
+                    <div
+                      className="lat-segmented db-redis-format"
+                      role="group"
+                      aria-label="Show the value as"
+                    >
+                      <button type="button" className={asJson ? '' : 'on'} onClick={() => setAsJson(false)}>
+                        Text
+                      </button>
+                      <button type="button" className={asJson ? 'on' : ''} onClick={() => setAsJson(true)}>
+                        JSON
+                      </button>
+                    </div>
+                  )}
+                  {asJson && json !== null ? (
+                    <pre className="db-redis-string json">{json}</pre>
+                  ) : (
+                    <textarea
+                      className="lat-textarea db-redis-string"
+                      value={string}
+                      readOnly={lockedReason !== undefined}
+                      title={lockedReason}
+                      onChange={(event) => useDb.getState().setRedisDraft(tab.id, event.target.value)}
+                      spellCheck={false}
+                    />
+                  )}
                   <div className="db-redis-save">
                     <Button
                       variant="primary"
                       icon="check"
-                      disabled={value.truncated}
-                      title={
-                        value.truncated ? 'The value is truncated; saving would drop the rest.' : undefined
-                      }
-                      onClick={() =>
-                        void useDb.getState().redisSave(tab.id, { kind: 'string', value: stringValue })
-                      }
+                      disabled={!tab.draft || lockedReason !== undefined}
+                      title={lockedReason}
+                      onClick={() => void useDb.getState().redisSave(tab.id)}
                     >
-                      Save String
+                      Save
                     </Button>
+                    {tab.draft && (
+                      <Button icon="discard" onClick={() => useDb.getState().setRedisDraft(tab.id, null)}>
+                        Revert
+                      </Button>
+                    )}
                   </div>
                 </>
               )}
@@ -366,19 +395,21 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                     <div className="db-kv-row" key={field}>
                       <span className="field">{field}</span>
                       <EditableValue
+                        tab={tab}
+                        name={`value:${field}`}
                         value={fieldValue}
-                        onSave={(next) => edit({ op: 'hashSet', key: value.key, field, value: next })}
-                        onRemove={() => edit({ op: 'hashDelete', key: value.key, field })}
+                        onSave={(next, expected) =>
+                          edit({ op: 'hashSet', key: value.key, field, value: next, expected })
+                        }
+                        onRemove={() => void remove(field, { op: 'hashDelete', key: value.key, field })}
                       />
                     </div>
                   ))}
                   <AddRow
+                    tab={tab}
                     one="field"
                     two="value"
-                    onAdd={(field, next) => {
-                      if (field.trim())
-                        edit({ op: 'hashSet', key: value.key, field: field.trim(), value: next });
-                    }}
+                    onAdd={(field, next) => edit({ op: 'hashAdd', key: value.key, field, value: next })}
                   />
                 </div>
               )}
@@ -388,17 +419,22 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                     <div className="db-kv-row" key={index}>
                       <span className="field">{index}</span>
                       <EditableValue
+                        tab={tab}
+                        name={`value:${index}`}
                         value={item}
-                        onSave={(next) => edit({ op: 'listSet', key: value.key, index, value: next })}
-                        onRemove={() => edit({ op: 'listRemove', key: value.key, index })}
+                        onSave={(next, expected) =>
+                          edit({ op: 'listSet', key: value.key, index, value: next, expected })
+                        }
+                        onRemove={() =>
+                          void remove(item, { op: 'listRemove', key: value.key, index, expected: item })
+                        }
                       />
                     </div>
                   ))}
                   <AddRow
+                    tab={tab}
                     one="push to tail"
-                    onAdd={(item) => {
-                      if (item) edit({ op: 'listPush', key: value.key, value: item, position: 'tail' });
-                    }}
+                    onAdd={(item) => edit({ op: 'listPush', key: value.key, value: item, position: 'tail' })}
                   />
                 </div>
               )}
@@ -408,31 +444,18 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                     <div className="db-kv-row" key={item}>
                       <span className="field">member</span>
                       <EditableValue
+                        tab={tab}
+                        name={`value:${item}`}
                         value={item}
-                        onSave={(next) => {
-                          if (!next || next === item) return;
-                          void (async () => {
-                            await useDb.getState().redisEdit(tab.id, {
-                              op: 'setAdd',
-                              key: value.key,
-                              member: next,
-                            });
-                            await useDb.getState().redisEdit(tab.id, {
-                              op: 'setRemove',
-                              key: value.key,
-                              member: item,
-                            });
-                          })();
-                        }}
-                        onRemove={() => edit({ op: 'setRemove', key: value.key, member: item })}
+                        onSave={(next) => edit({ op: 'setReplace', key: value.key, member: item, next })}
+                        onRemove={() => void remove(item, { op: 'setRemove', key: value.key, member: item })}
                       />
                     </div>
                   ))}
                   <AddRow
+                    tab={tab}
                     one="new member"
-                    onAdd={(member) => {
-                      if (member) edit({ op: 'setAdd', key: value.key, member });
-                    }}
+                    onAdd={(member) => edit({ op: 'setAdd', key: value.key, member })}
                   />
                 </div>
               )}
@@ -442,16 +465,21 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                     <div className="db-kv-row" key={item.value}>
                       <EditableValue
                         className="field score"
+                        tab={tab}
+                        name={`value:${item.value}`}
                         value={item.score}
-                        onSave={(next) => {
-                          const raw = next.trim();
-                          if (!raw) return;
-                          const score = Number(raw);
-                          if (!Number.isFinite(score)) {
-                            useDb.getState().toast('warning', 'Score must be a number.');
-                            return;
-                          }
-                          edit({ op: 'zsetSet', key: value.key, member: item.value, score });
+                        onSave={async (next, expected) => {
+                          const score = parseScore(next);
+                          return (
+                            score !== null &&
+                            edit({
+                              op: 'zsetSet',
+                              key: value.key,
+                              member: item.value,
+                              score,
+                              expected,
+                            })
+                          );
                         }}
                       />
                       <span className="value row-value">
@@ -462,7 +490,9 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                           type="button"
                           className="lat-iconbtn db-kv-remove"
                           title="Remove member"
-                          onClick={() => edit({ op: 'zsetRemove', key: value.key, member: item.value })}
+                          onClick={() =>
+                            void remove(item.value, { op: 'zsetRemove', key: value.key, member: item.value })
+                          }
                         >
                           <Icon name="trash" size={11} />
                         </button>
@@ -470,20 +500,12 @@ export function RedisView({ tab }: { tab: RedisTab }) {
                     </div>
                   ))}
                   <AddRow
+                    tab={tab}
                     one="member"
                     two="score"
-                    onAdd={(member, score) => {
-                      const raw = score.trim();
-                      const scoreValue = Number(raw);
-                      if (!member || !raw) {
-                        useDb.getState().toast('warning', 'A member and a numeric score are required.');
-                        return;
-                      }
-                      if (!Number.isFinite(scoreValue)) {
-                        useDb.getState().toast('warning', 'Score must be a number.');
-                        return;
-                      }
-                      edit({ op: 'zsetSet', key: value.key, member, score: scoreValue });
+                    onAdd={async (member, text) => {
+                      const score = parseScore(text);
+                      return score !== null && edit({ op: 'zsetAdd', key: value.key, member, score });
                     }}
                   />
                 </div>
@@ -518,138 +540,102 @@ export function RedisView({ tab }: { tab: RedisTab }) {
   );
 }
 
-/** Context menu for one key row; actions resolve through the store at click time. */
-/** A value that trails the input by `delay` ms. */
-function useDelayedValue<T>(value: T, delay: number): T {
-  const [settled, setSettled] = useState(value);
-  useEffect(() => {
-    const timer = setTimeout(() => setSettled(value), delay);
-    return () => clearTimeout(timer);
-  }, [value, delay]);
-  return settled;
+/** A plain word finds every key that contains it; with wildcards the text is the pattern itself. */
+function filterPattern(text: string): string {
+  if (!text.trim()) return '*';
+  return /[*?[\]]/.test(text) ? text : `*${text}*`;
 }
 
-export interface RedisKeyNode {
-  /** Last separator segment, the label this node shows. */
-  name: string;
-  /** Full prefix path, the key for the expanded set. */
-  path: string;
-  folders: RedisKeyNode[];
-  /** Keys that end exactly at this prefix. */
-  keys: Array<{ key: string; type: string; ttl: number }>;
-  count: number;
+function filterText(pattern: string): string {
+  if (pattern === '*') return '';
+  const word = pattern.slice(1, -1);
+  return pattern === `*${word}*` && !/[*?[\]]/.test(word) ? word : pattern;
 }
 
-/** Splits keys on the separator into a folder tree, sorted folders first. */
-export function buildKeyTree(
-  keys: Array<{ key: string; type: string; ttl: number }>,
-  separator: string,
-): RedisKeyNode[] {
-  const root: RedisKeyNode = { name: '', path: '', folders: [], keys: [], count: 0 };
-  for (const entry of keys) {
-    const parts = separator ? entry.key.split(separator) : [entry.key];
-    let node = root;
-    node.count += 1;
-    for (let index = 0; index < parts.length - 1; index += 1) {
-      const name = parts[index]!;
-      const path = node.path ? `${node.path}${separator}${name}` : name;
-      let next = node.folders.find((folder) => folder.path === path);
-      if (!next) {
-        next = { name, path, folders: [], keys: [], count: 0 };
-        node.folders.push(next);
-      }
-      next.count += 1;
-      node = next;
-    }
-    node.keys.push(entry);
-  }
-  const sort = (node: RedisKeyNode): void => {
-    node.folders.sort((a, b) => a.name.localeCompare(b.name));
-    node.keys.sort((a, b) => a.key.localeCompare(b.key));
-    node.folders.forEach(sort);
-  };
-  sort(root);
-  return root.folders;
-}
-
-function KeyBranch({
-  node,
-  depth,
+function KeyTreeRow({
+  row,
   separator,
-  expanded,
-  forceOpen,
-  onToggle,
   selected,
+  onToggle,
   onSelect,
   onMenu,
 }: {
-  node: RedisKeyNode;
-  depth: number;
+  row: KeyRow;
   separator: string;
-  expanded: string[];
-  forceOpen?: boolean;
+  selected: boolean;
   onToggle: (path: string) => void;
-  selected: string | null;
   onSelect: (key: string) => void;
   onMenu: (event: React.MouseEvent, key: string) => void;
 }) {
-  const open = forceOpen || expanded.includes(node.path);
+  const style = { paddingLeft: 8 + row.depth * 14 };
+  if (row.kind === 'folder') {
+    const { path, name, count } = row.node;
+    return (
+      <button
+        type="button"
+        className="db-key-group-head"
+        aria-expanded={row.open}
+        style={style}
+        title={`${path}${separator}…`}
+        onClick={() => onToggle(path)}
+      >
+        <Icon name={row.open ? 'chevron-down' : 'chevron-right'} size={11} />
+        <Icon name={row.open ? 'folder-open' : 'folder'} size={13} style={{ color: groupColor(path) }} />
+        <span className="name">{name || '(empty)'}</span>
+        <span className="count">{count}</span>
+      </button>
+    );
+  }
+  const { key, type, ttl } = row.entry;
   return (
-    <>
-      <div className="db-key-group">
-        <button
-          type="button"
-          className="db-key-group-head"
-          aria-expanded={open}
-          style={{ paddingLeft: 6 + depth * 14 }}
-          title={`${node.path}${separator}…`}
-          onClick={() => onToggle(node.path)}
-        >
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} size={11} />
-          <span className="db-key-group-dot" style={{ background: groupColor(node.path) }} />
-          <span className="name">{node.name}</span>
-          <span className="count">{node.count}</span>
-        </button>
-        {open && (
-          <>
-            {node.folders.map((folder) => (
-              <KeyBranch
-                key={folder.path}
-                node={folder}
-                depth={depth + 1}
-                separator={separator}
-                expanded={expanded}
-                forceOpen={forceOpen}
-                onToggle={onToggle}
-                selected={selected}
-                onSelect={onSelect}
-                onMenu={onMenu}
-              />
-            ))}
-            {node.keys.map((key) => (
-              <div
-                key={key.key}
-                className={`db-key-row ${selected === key.key ? 'selected' : ''}`}
-                style={{ paddingLeft: 22 + (depth + 1) * 14 }}
-                onClick={() => onSelect(key.key)}
-                onContextMenu={(event) => onMenu(event, key.key)}
-                title={key.key}
-              >
-                <Icon name="key" size={11} className={`db-key-type ${key.type}`} />
-                <span className="name">
-                  {key.key.slice(node.path ? node.path.length + separator.length : 0)}
-                </span>
-                <span className="type">{key.type}</span>
-                {key.ttl >= 0 && <span className="ttl">{key.ttl}s</span>}
-              </div>
-            ))}
-          </>
-        )}
-      </div>
-    </>
+    <div
+      role="button"
+      tabIndex={0}
+      className={`db-key-row ${selected ? 'selected' : ''}`}
+      style={style}
+      title={key}
+      onClick={() => onSelect(key)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') onSelect(key);
+      }}
+      onContextMenu={(event) => onMenu(event, key)}
+    >
+      <span className={`db-key-badge ${type}`}>{TYPE_SIGNS[type] ?? '?'}</span>
+      <span className="name">{row.label}</span>
+      {ttl >= 0 && (
+        <span className="ttl" title={`Expires in ${shortTime(ttl)}`}>
+          {shortTime(ttl)}
+        </span>
+      )}
+    </div>
   );
 }
 
+/** One letter per type; the full name stands in the bar above the list. */
+const TYPE_SIGNS: Record<string, string> = {
+  string: 'S',
+  hash: 'H',
+  list: 'L',
+  set: 'E',
+  zset: 'Z',
+  stream: 'X',
+};
+
+function shortTime(seconds: number): string {
+  if (seconds < 90) return `${seconds} s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  return seconds < 129_600 ? `${Math.round(seconds / 3600)} h` : `${Math.round(seconds / 86_400)} d`;
+}
+
+/** A finite score, or null after telling the user what is missing. */
+function parseScore(text: string): number | null {
+  const score = text.trim() === '' ? NaN : Number(text);
+  if (Number.isFinite(score)) return score;
+  useDb.getState().toast('warning', 'The score must be a number.');
+  return null;
+}
+
+/** Context menu for one key row; actions resolve through the store at click time. */
 function keyMenuEntries(tabId: string, name: string): MenuEntry[] {
   return [
     { label: 'Open', icon: 'key', onSelect: () => void useDb.getState().redisSelectKey(tabId, name) },
@@ -676,52 +662,92 @@ function formatBytes(value: number): string {
   return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/**
+ * A value that turns into a field on double click. The text is kept in the store until it is saved,
+ * together with the value it replaces: reloading the key must not point it at another one.
+ */
 function EditableValue({
+  tab,
+  name,
   value,
   className,
   onSave,
   onRemove,
 }: {
+  tab: RedisTab;
+  name: string;
   value: string;
   className?: string;
-  onSave: (next: string) => void;
+  /** Resolves to false when nothing was saved. */
+  onSave: (next: string, expected: string) => Promise<boolean>;
   onRemove?: () => void;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const draft = tab.fields[name];
+  const setDraft = (next: TextDraft | null) => useDb.getState().setRedisField(tab.id, name, next);
+  const open = () => setDraft({ text: value, original: value });
 
-  useEffect(() => {
-    setDraft(value);
-  }, [value]);
+  const save = async () => {
+    if (saving || !draft) return;
+    const next = applyTextEdit(draft.original, draft.text);
+    if (next === draft.original) return setDraft(null);
+    setSaving(true);
+    const saved = await onSave(next, draft.original);
+    setSaving(false);
+    if (saved) setDraft(null);
+  };
 
   return (
     <span className={`value row-value ${className ?? ''}`}>
-      {editing ? (
-        <input
-          className="db-kv-input"
-          autoFocus
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          onBlur={() => {
-            setEditing(false);
-            setDraft(value);
-          }}
+      {!draft ? (
+        <span
+          className="db-kv-text"
+          role="button"
+          tabIndex={0}
+          title="Double-click to edit"
+          onDoubleClick={open}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              onSave(draft);
-              setEditing(false);
-            } else if (event.key === 'Escape') {
-              setDraft(value);
-              setEditing(false);
-            }
+            if (event.key === 'Enter') open();
           }}
-        />
-      ) : (
-        <span className="db-kv-text" title="Double-click to edit" onDoubleClick={() => setEditing(true)}>
+        >
           {value}
         </span>
+      ) : (
+        <>
+          <textarea
+            className="db-kv-input"
+            autoFocus
+            rows={Math.min(10, draft.text.split('\n').length)}
+            value={draft.text}
+            readOnly={saving}
+            title="Enter saves, Shift+Enter adds a line, Escape cancels"
+            onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+            onBlur={() => {
+              if (applyTextEdit(draft.original, draft.text) === draft.original) setDraft(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setDraft(null);
+              } else if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                void save();
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="lat-iconbtn"
+            title="Save"
+            disabled={saving}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => void save()}
+          >
+            <Icon name="check" size={11} />
+          </button>
+        </>
       )}
-      {onRemove && (
+      {onRemove && !draft && (
         <button type="button" className="lat-iconbtn db-kv-remove" title="Remove" onClick={onRemove}>
           <Icon name="trash" size={11} />
         </button>
@@ -731,41 +757,45 @@ function EditableValue({
 }
 
 function AddRow({
+  tab,
   one,
   two,
   onAdd,
 }: {
+  tab: RedisTab;
   one: string;
   two?: string;
-  onAdd: (first: string, second: string) => void;
+  /** Resolves to false when nothing was added. */
+  onAdd: (first: string, second: string) => Promise<boolean>;
 }) {
-  const [first, setFirst] = useState('');
-  const [second, setSecond] = useState('');
-  const submit = () => {
-    if (!first.trim()) return;
-    onAdd(first, second);
-    setFirst('');
-    setSecond('');
+  const first = tab.fields['add:1']?.text ?? '';
+  const second = tab.fields['add:2']?.text ?? '';
+  const setText = (name: string, text: string) =>
+    useDb.getState().setRedisField(tab.id, name, text ? { text, original: '' } : null);
+  const submit = async () => {
+    if (!first || !(await onAdd(first, second))) return;
+    setText('add:1', '');
+    setText('add:2', '');
   };
+  const field = (name: string, text: string, placeholder: string) => (
+    <textarea
+      className="db-kv-input"
+      rows={Math.min(10, text.split('\n').length)}
+      value={text}
+      placeholder={placeholder}
+      onChange={(event) => setText(name, event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        void submit();
+      }}
+    />
+  );
   return (
     <div className="db-kv-row db-kv-add">
-      <input
-        className="db-kv-input"
-        value={first}
-        placeholder={one}
-        onChange={(event) => setFirst(event.target.value)}
-        onKeyDown={(event) => event.key === 'Enter' && submit()}
-      />
-      {two && (
-        <input
-          className="db-kv-input"
-          value={second}
-          placeholder={two}
-          onChange={(event) => setSecond(event.target.value)}
-          onKeyDown={(event) => event.key === 'Enter' && submit()}
-        />
-      )}
-      <button type="button" className="lat-btn" onClick={submit} disabled={!first.trim()}>
+      {field('add:1', first, one)}
+      {two && field('add:2', second, two)}
+      <button type="button" className="lat-btn" onClick={() => void submit()} disabled={!first}>
         <Icon name="plus" size={12} /> Add
       </button>
     </div>

@@ -45,8 +45,6 @@ export interface GitCommit {
   subject: string;
   body: string;
   refs: GitRefLabel[];
-  /** Raw signature status letter from `%G?`; omitted when the commit is unsigned. */
-  signature?: string;
 }
 
 export interface GitReflogEntry {
@@ -172,8 +170,24 @@ export interface GitConfig {
 export type GitOpenViewPayload =
   { kind: 'blame'; path: string } | { kind: 'history'; path: string } | { kind: 'commit'; sha: string };
 
+/** Commit text that is not committed yet; the host keeps it per repository. */
+export interface GitCommitDraft {
+  message: string;
+  amend: boolean;
+  author: string;
+  /** HEAD when it was saved: `amend` is only meant for this commit. */
+  head: string | null;
+}
+
+export interface GitSaveDraftParams {
+  root: string;
+  /** Null when there is nothing left to keep. */
+  draft: GitCommitDraft | null;
+}
+
 export interface GitInitPayload {
   state: GitRepoState | null;
+  draft?: GitCommitDraft;
   config: GitConfig;
   version?: string;
   view?: GitOpenViewPayload;
@@ -363,7 +377,8 @@ export interface GitResetParams {
 export interface GitStashParams {
   action: 'push' | 'pop' | 'apply' | 'drop' | 'list';
   message?: string;
-  index?: number;
+  /** The stash to pop, apply or drop. */
+  sha?: string;
   includeUntracked?: boolean;
 }
 
@@ -413,8 +428,23 @@ export interface GitFileHistoryResult {
 
 export interface GitActionResult {
   ok: boolean;
+  /** Set when the commit exists although a later step failed. */
+  committed?: boolean;
   message?: string;
   stderr?: string;
+  /** Present when `git/undo` can reverse the action. */
+  undo?: string;
+}
+
+/** Figures about the history of the current branch. */
+export interface GitInsights {
+  authors: { name: string; email: string }[];
+  /** Commits of the last year, newest first: time in seconds and position in `authors`. */
+  commits: [time: number, author: number][];
+  /** Files with the most commits in the last 90 days. */
+  files: { path: string; commits: number }[];
+  /** There are more commits than were read. */
+  truncated: boolean;
 }
 
 /** History editing actions that rewrite local unpushed commits. */

@@ -1,11 +1,11 @@
-import { useState, type MouseEvent } from 'react';
 import {
   GIT_METHODS,
   formatAutoFetchInterval,
   type GitAutoFetchMode,
   type GitAutoFetchTags,
 } from '@lattice/protocol';
-import { Button, ContextMenu, Icon, IconButton, type MenuEntry } from '@lattice/ui/core';
+import { Button, Icon, IconButton, type MenuEntry } from '@lattice/ui/core';
+import { useMenu } from './rowList';
 import { useGit } from './store';
 import { autoFetchSummary, displayTime } from './format';
 
@@ -21,12 +21,7 @@ export function Header() {
   const autoFetchStatus = useGit((state) => state.autoFetchStatus);
   const busy = useGit((state) => state.busy);
   const stashEntries = useGit((state) => state.stashEntries);
-  const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
-
-  const openMenu = (event: MouseEvent, entries: MenuEntry[]) => {
-    event.preventDefault();
-    setMenu({ x: event.clientX, y: event.clientY, entries });
-  };
+  const { menu, openMenu } = useMenu();
 
   const autoFetch = config.autoFetch;
   const updateConfig = (key: string, value: unknown) => void useGit.getState().updateConfig(key, value);
@@ -213,26 +208,26 @@ export function Header() {
       label: 'Pop Latest',
       icon: 'arrow-up',
       disabled: stashEntries.length === 0,
-      onSelect: () => void useGit.getState().stashAction('pop', 0),
+      onSelect: () => void useGit.getState().stashAction('pop', stashEntries[0]),
     },
     {
       label: 'Apply Latest',
       icon: 'arrow-down',
       disabled: stashEntries.length === 0,
-      onSelect: () => void useGit.getState().stashAction('apply', 0),
+      onSelect: () => void useGit.getState().stashAction('apply', stashEntries[0]),
     },
     {
       label: 'Drop Latest',
       icon: 'trash',
       danger: true,
       disabled: stashEntries.length === 0,
-      onSelect: () => void useGit.getState().stashAction('drop', 0),
+      onSelect: () => void useGit.getState().stashAction('drop', stashEntries[0]),
     },
     ...(stashEntries.length > 0 ? ([{ separator: true }] as MenuEntry[]) : []),
     ...stashEntries.slice(0, 8).map<MenuEntry>((entry) => ({
       label: `${entry.message} · ${displayTime(entry.time)}`,
       icon: 'stash',
-      onSelect: () => void useGit.getState().stashAction('apply', entry.index),
+      onSelect: () => void useGit.getState().stashAction('apply', entry),
     })),
   ];
 
@@ -383,7 +378,7 @@ export function Header() {
       )}
       <IconButton icon="refresh" label="Refresh" onClick={() => void useGit.getState().refreshAll()} />
 
-      {menu && <ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onClose={() => setMenu(null)} />}
+      {menu}
     </div>
   );
 }

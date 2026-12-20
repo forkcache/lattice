@@ -7,6 +7,7 @@ import type {
   GitAutoFetchMode,
   GitAutoFetchStatus,
   GitAutoFetchTags,
+  GitCommitDraft,
   GitCommitParams,
   GitConfig,
   GitDiscardParams,
@@ -29,6 +30,7 @@ import type {
   GitRebaseParams,
   GitRepoState,
   GitResetParams,
+  GitSaveDraftParams,
   GitSaveFileParams,
   GitSquashParams,
   GitStashParams,
@@ -45,7 +47,8 @@ import {
   normalizeAutoFetchConfig,
   normalizeUiConfig,
 } from '@lattice/protocol';
-import { GitError, GitService } from './gitService';
+import { assertSha, GitError, GitService } from './gitService';
+import { UndoLog } from './undo';
 import { readEditorTheme } from './theme';
 import { getWebviewHtml } from './webviewAssets';
 
@@ -57,12 +60,14 @@ export interface GitPanelHooks {
 }
 
 export class GitPanel {
+  static readonly viewType = 'lattice.git';
   static current: GitPanel | undefined;
 
-  private readonly panel: vscode.WebviewPanel;
   private readonly revisionProvider: vscode.Disposable;
   private disposed = false;
   private pending = 0;
+  private readonly undo = new UndoLog((reason) => this.confirmLoss(reason));
+  private lastPatch: { text: string; bytes: Buffer } | undefined;
 
   static show(
     context: vscode.ExtensionContext,
@@ -80,7 +85,25 @@ export class GitPanel {
       } satisfies ToWebview);
       return GitPanel.current;
     }
-    GitPanel.current = new GitPanel(context, service, onRefresh, initialView, hooks);
+    const panel = vscode.window.createWebviewPanel(
+      GitPanel.viewType,
+      'Lattice Git',
+      vscode.ViewColumn.Active,
+      { retainContextWhenHidden: true, enableFindWidget: false },
+    );
+    return GitPanel.attach(panel, context, service, onRefresh, initialView, hooks);
+  }
+
+  /** Takes over a panel, either a new one or one the editor brought back after a restart. */
+  static attach(
+    panel: vscode.WebviewPanel,
+    context: vscode.ExtensionContext,
+    service: GitService,
+    onRefresh: () => void,
+    initialView?: ViewPayload,
+    hooks: GitPanelHooks = {},
+  ): GitPanel {
+    GitPanel.current = new GitPanel(panel, context, service, onRefresh, initialView, hooks);
     return GitPanel.current;
   }
 
@@ -90,18 +113,17 @@ export class GitPanel {
   }
 
   private constructor(
+    private readonly panel: vscode.WebviewPanel,
     private readonly context: vscode.ExtensionContext,
     private service: GitService,
     private readonly onRefresh: () => void,
     private initialView?: ViewPayload,
     private readonly hooks: GitPanelHooks = {},
   ) {
-    this.panel = vscode.window.createWebviewPanel('lattice.git', 'Lattice Git', vscode.ViewColumn.Active, {
+    this.panel.webview.options = {
       enableScripts: true,
-      retainContextWhenHidden: true,
-      enableFindWidget: false,
       localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'dist', 'webview')],
-    });
+    };
     this.panel.iconPath = vscode.Uri.joinPath(context.extensionUri, 'media', 'icon.png');
     this.panel.webview.html = getWebviewHtml(this.panel.webview, context.extensionUri, 'Lattice Git');
     // A commit's file opens as a read-only document, so the editor can colour
@@ -117,7 +139,7 @@ export class GitPanel {
     this.panel.onDidDispose(() => {
       this.disposed = true;
       this.revisionProvider.dispose();
-      GitPanel.current = undefined;
+      if (GitPanel.current === this) GitPanel.current = undefined;
     });
     this.panel.webview.onDidReceiveMessage((message: ToHost) => void this.onMessage(message));
   }
@@ -130,8 +152,7 @@ export class GitPanel {
   setService(service: GitService): void {
     if (this.service.root === service.root) return;
     this.service = service;
-    this.postConfig();
-    void this.sendState();
+    void this.sendInit();
   }
 
   dispose(): void {
@@ -170,16 +191,7 @@ export class GitPanel {
 
   private async onMessage(message: ToHost): Promise<void> {
     if (message.kind === 'ready') {
-      const payload: GitInitPayload = {
-        state: await safe(() => this.service.getState()),
-        config: readConfig(this.scope()),
-        version: this.context.extension.packageJSON.version,
-        view: this.initialView,
-        theme: await readEditorTheme(),
-        autoFetch: this.hooks.autoFetchStatus?.(),
-      };
-      this.initialView = undefined;
-      this.postEvent('git/init', payload);
+      await this.sendInit();
       return;
     }
     if (message.kind !== 'request') return;
@@ -208,6 +220,37 @@ export class GitPanel {
     }
   }
 
+  private async initPayload(): Promise<GitInitPayload> {
+    const { root } = this.service;
+    return {
+      state: await safe(() => this.service.getState()),
+      draft: this.context.workspaceState.get<GitCommitDraft>(draftKey(root)),
+      config: readConfig(this.scope()),
+      version: this.context.extension.packageJSON.version,
+      theme: await readEditorTheme(),
+      autoFetch: this.hooks.autoFetchStatus?.(),
+    };
+  }
+
+  private async sendInit(): Promise<void> {
+    const payload = await this.initPayload();
+    this.postEvent('git/init', { ...payload, view: this.initialView } satisfies GitInitPayload);
+    this.initialView = undefined;
+    // Report why the state is missing instead of only showing an empty window.
+    if (!payload.state) await this.sendState();
+  }
+
+  /** The window may have closed while the commit ran, so its text must not come back as a draft. */
+  private async commit(params: GitCommitParams): Promise<GitActionResult> {
+    const key = draftKey(this.service.root);
+    const result = await this.service.commit(params);
+    const draft = this.context.workspaceState.get<GitCommitDraft>(key);
+    if (result.committed && draft?.message.trim() === params.message.trim()) {
+      await this.context.workspaceState.update(key, undefined);
+    }
+    return result;
+  }
+
   private post(message: ToWebview): void {
     if (!this.disposed) void this.panel.webview.postMessage(message);
   }
@@ -223,13 +266,7 @@ export class GitPanel {
     const p = (params ?? {}) as Record<string, unknown>;
     switch (method) {
       case GIT_METHODS.init: {
-        return {
-          state: await safe(() => this.service.getState()),
-          config: readConfig(this.scope()),
-          version: this.context.extension.packageJSON.version,
-          theme: await readEditorTheme(),
-          autoFetch: this.hooks.autoFetchStatus?.(),
-        } satisfies Omit<GitInitPayload, 'view'>;
+        return this.initPayload();
       }
       case GIT_METHODS.state:
         return this.service.getState();
@@ -247,8 +284,10 @@ export class GitPanel {
         return this.service.stage((p.paths ?? []) as GitPathParam[]);
       case GIT_METHODS.unstage:
         return this.service.unstage((p.paths ?? []) as GitPathParam[]);
-      case GIT_METHODS.discard:
-        return this.service.discard(p as unknown as GitDiscardParams);
+      case GIT_METHODS.discard: {
+        const target = p as unknown as GitDiscardParams;
+        return this.undo.files(this.service, pathsOf([target]), () => this.service.discard(target));
+      }
       case GIT_METHODS.stageHunks:
         return this.service.stageHunks(p as unknown as GitHunkSelection);
       case GIT_METHODS.unstageHunks:
@@ -257,10 +296,17 @@ export class GitPanel {
         return this.service.stageLines(p as unknown as GitLineSelection);
       case GIT_METHODS.unstageLines:
         return this.service.unstageLines(p as unknown as GitLineSelection);
-      case GIT_METHODS.discardHunks:
-        return this.service.discardHunks(p as unknown as GitHunkSelection);
+      case GIT_METHODS.discardHunks: {
+        const target = p as unknown as GitHunkSelection;
+        return this.undo.files(this.service, pathsOf([target]), () => this.service.discardHunks(target));
+      }
       case GIT_METHODS.commit:
-        return this.service.commit(p as unknown as GitCommitParams);
+        return this.commit(p as unknown as GitCommitParams);
+      case GIT_METHODS.saveDraft: {
+        const { root, draft } = p as unknown as GitSaveDraftParams;
+        await this.context.workspaceState.update(draftKey(root), draft ?? undefined);
+        return { ok: true };
+      }
       case GIT_METHODS.fetch:
         return this.service.fetch(p.remote ? { remote: String(p.remote) } : {});
       case GIT_METHODS.pull:
@@ -300,7 +346,11 @@ export class GitPanel {
           'Delete',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.deleteBranch(target);
+        // A branch on a remote is out of reach for an undo.
+        if (target.remote) return this.service.deleteBranch(target);
+        return this.undo.refs(this.service, [`refs/heads/${target.name}`], () =>
+          this.service.deleteBranch(target),
+        );
       }
       case GIT_METHODS.renameBranch:
         return this.service.renameBranch(p as unknown as { from: string; to: string });
@@ -308,8 +358,20 @@ export class GitPanel {
         return this.service.merge(p as unknown as GitMergeParams);
       case GIT_METHODS.rebase:
         return this.service.rebase(p as unknown as GitRebaseParams);
-      case GIT_METHODS.abortOperation:
-        return this.service.abortOperation();
+      case GIT_METHODS.abortOperation: {
+        const { operation } = await this.service.getState();
+        const confirmed = await this.confirm(
+          `Abort the ${operation ?? 'operation'}?`,
+          operation === 'merge'
+            ? 'You can undo this right afterwards.'
+            : 'Conflicts you have resolved are lost.',
+          undefined,
+          'Abort',
+        );
+        if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+        const action = () => this.service.abortOperation();
+        return operation === 'merge' ? this.undo.hard(this.service, 'HEAD', action) : action();
+      }
       case GIT_METHODS.cherryPick:
         return this.service.cherryPick(String(p.sha));
       case GIT_METHODS.cherryPickMany:
@@ -331,8 +393,14 @@ export class GitPanel {
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
         return this.service.revertFile(target);
       }
-      case GIT_METHODS.rewordCommit:
-        return this.service.rewordCommit(String(p.sha), String(p.message));
+      case GIT_METHODS.rewordCommit: {
+        const sha = String(p.sha);
+        // The last commit gets its message without a rebase.
+        const head = (await this.service.run(['rev-parse', 'HEAD'])).stdout.trim();
+        return this.undo.history(this.service, sha === head ? {} : rewritten(sha), () =>
+          this.service.rewordCommit(sha, String(p.message)),
+        );
+      }
       case GIT_METHODS.fixupCommit: {
         const fixup = p as unknown as GitFixupParams;
         const confirmed = await this.confirm(
@@ -342,7 +410,9 @@ export class GitPanel {
           'Fixup',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.fixupCommit(fixup);
+        return this.undo.history(this.service, rewritten(fixup.target), () =>
+          this.service.fixupCommit(fixup),
+        );
       }
       case GIT_METHODS.squashCommits: {
         const squash = p as unknown as GitSquashParams;
@@ -353,7 +423,9 @@ export class GitPanel {
           'Squash',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.squashCommits(squash);
+        return this.undo.history(this.service, rewritten(...squash.shas), () =>
+          this.service.squashCommits(squash),
+        );
       }
       case GIT_METHODS.dropCommits: {
         const drop = p as unknown as GitDropParams;
@@ -364,7 +436,7 @@ export class GitPanel {
           'Drop',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.dropCommits(drop);
+        return this.undo.history(this.service, rewritten(...drop.shas), () => this.service.dropCommits(drop));
       }
       case GIT_METHODS.rebasePlan:
         return this.service.rebasePlan(p as unknown as GitRebasePlanParams);
@@ -377,7 +449,11 @@ export class GitPanel {
           'Start Rebase',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.interactiveRebase(rebase);
+        return this.undo.history(
+          this.service,
+          { ranges: [rebase.root ? ['HEAD'] : [`${assertSha(String(rebase.base))}..HEAD`]] },
+          () => this.service.interactiveRebase(rebase),
+        );
       }
       case GIT_METHODS.continueOperation:
         return this.service.continueOperation();
@@ -388,13 +464,17 @@ export class GitPanel {
         const confirmed = await this.confirm(
           `Reset ${reset.mode} to ${short(reset.sha)}?`,
           reset.mode === 'hard'
-            ? 'Hard reset discards staged and working tree changes. This cannot be undone.'
+            ? 'Staged and unstaged changes are discarded too. You can undo this right afterwards.'
             : 'The current branch will be moved to the selected commit.',
           `git reset --${reset.mode} ${reset.sha}`,
           'Reset',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.reset(reset);
+        const action = () => this.service.reset(reset);
+        if (reset.mode === 'hard') return this.undo.hard(this.service, assertSha(reset.sha), action);
+        if (reset.mode === 'keep')
+          return this.undo.history(this.service, { target: assertSha(reset.sha) }, action);
+        return this.undo.index(this.service, assertSha(reset.sha), reset.mode, action);
       }
       case GIT_METHODS.createTag:
         return this.service.createTag(p as unknown as GitTagParams);
@@ -406,18 +486,25 @@ export class GitPanel {
           'Delete',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.deleteTag(String(p.name));
+        return this.undo.refs(this.service, [`refs/tags/${String(p.name)}`], () =>
+          this.service.deleteTag(String(p.name)),
+        );
       }
       case GIT_METHODS.stash: {
         const stash = p as unknown as GitStashParams;
         if (stash.action === 'drop') {
           const confirmed = await this.confirm(
             'Drop this stash?',
-            'The stashed changes will be permanently discarded.',
-            `git stash drop stash@{${stash.index ?? 0}}`,
+            'You can undo this right afterwards.',
+            undefined,
             'Drop',
           );
           if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
+          return this.undo.stashDrop(
+            this.service,
+            String(stash.sha),
+            async () => (await this.service.stash(stash)) as GitActionResult,
+          );
         }
         return this.service.stash(stash);
       }
@@ -432,6 +519,8 @@ export class GitPanel {
         return { ok: true };
       case GIT_METHODS.branchesContaining:
         return this.service.branchesContaining(String(p.sha));
+      case GIT_METHODS.commitSignature:
+        return this.service.commitSignature(String(p.sha));
       case GIT_METHODS.resolveRevision:
         return this.service.resolveRevision(String(p.ref ?? ''));
       case GIT_METHODS.openFile: {
@@ -463,8 +552,11 @@ export class GitPanel {
         void vscode.window.showWarningMessage(`Lattice Git: ${params.path} is not in the working tree.`);
         return { ok: true };
       }
-      case GIT_METHODS.createPatch:
-        return this.service.createPatch(p as unknown as GitPatchParams);
+      case GIT_METHODS.createPatch: {
+        const bytes = await this.service.createPatchData(p as unknown as GitPatchParams);
+        this.lastPatch = { text: bytes.toString('utf8'), bytes };
+        return this.lastPatch.text;
+      }
       case GIT_METHODS.applyPatch: {
         const picked = await vscode.window.showOpenDialog({
           canSelectMany: false,
@@ -473,7 +565,7 @@ export class GitPanel {
         });
         if (!picked || !picked[0]) return { ok: false, cancelled: true, message: 'Cancelled.' };
         try {
-          const content = await fs.promises.readFile(picked[0].fsPath, 'utf8');
+          const content = await fs.promises.readFile(picked[0].fsPath);
           return await this.service.applyPatch(content);
         } catch (error) {
           return {
@@ -488,7 +580,9 @@ export class GitPanel {
         const defaultUri = folder ? vscode.Uri.joinPath(folder, params.suggestedName) : undefined;
         const target = await vscode.window.showSaveDialog({ defaultUri, saveLabel: 'Save' });
         if (!target) return { ok: false, cancelled: true };
-        await fs.promises.writeFile(target.fsPath, params.content, 'utf8');
+        // The webview only holds text; write the original bytes of the patch it shows.
+        const patch = this.lastPatch?.text === params.content ? this.lastPatch.bytes : undefined;
+        await fs.promises.writeFile(target.fsPath, patch ?? params.content);
         return { ok: true, path: target.fsPath };
       }
       case GIT_METHODS.pickFolder: {
@@ -527,27 +621,34 @@ export class GitPanel {
         await this.service.clearConsole();
         return { ok: true };
       case GIT_METHODS.resolveConflict:
-        return this.service.resolveConflict(p as unknown as Parameters<GitService['resolveConflict']>[0]);
+        return this.undo.files(this.service, [String(p.path)], () =>
+          this.service.resolveConflict(p as unknown as Parameters<GitService['resolveConflict']>[0]),
+        );
+      case GIT_METHODS.undo:
+        return this.undo.run(String(p.token));
+      case GIT_METHODS.insights:
+        return this.service.insights();
       case GIT_METHODS.discardMany: {
         const target = p as unknown as Parameters<GitService['discardMany']>[0];
         const confirmed = await this.confirm(
           `Discard changes in ${target.entries.length} ${target.entries.length === 1 ? 'file' : 'files'}?`,
-          'The changes will be permanently discarded from the working tree.',
+          'You can undo this right afterwards.',
           'git restore (selected files)',
           'Discard',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.discardMany(target);
+        return this.undo.files(this.service, pathsOf(target.entries), () => this.service.discardMany(target));
       }
       case GIT_METHODS.discardLines: {
         const confirmed = await this.confirm(
           'Discard the selected lines?',
-          'The selected changes will be removed from the working tree.',
+          'You can undo this right afterwards.',
           'git apply --reverse (selected lines)',
           'Discard',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.discardLines(p as unknown as GitLineSelection);
+        const lines = p as unknown as GitLineSelection;
+        return this.undo.files(this.service, pathsOf([lines]), () => this.service.discardLines(lines));
       }
       case GIT_METHODS.deleteBranches: {
         const target = p as unknown as Parameters<GitService['deleteBranches']>[0];
@@ -558,7 +659,8 @@ export class GitPanel {
           'Delete',
         );
         if (!confirmed) return { ok: false, message: 'Cancelled.' } satisfies GitActionResult;
-        return this.service.deleteBranches(target);
+        const refs = target.names.map((name) => `refs/heads/${name}`);
+        return this.undo.refs(this.service, refs, () => this.service.deleteBranches(target));
       }
       case GIT_METHODS.addRemote:
         return this.service.addRemote(p as unknown as Parameters<GitService['addRemote']>[0]);
@@ -595,6 +697,15 @@ export class GitPanel {
     }
   }
 
+  private async confirmLoss(reason: string): Promise<boolean> {
+    const choice = await vscode.window.showWarningMessage(
+      'This cannot be undone. Continue?',
+      { modal: true, detail: reason },
+      'Continue',
+    );
+    return choice === 'Continue';
+  }
+
   private async confirm(
     title: string,
     detail: string | undefined,
@@ -619,7 +730,13 @@ export function revisionUri(sha: string, path: string): vscode.Uri {
   });
 }
 
+/** Workspace storage key of a repository's unfinished commit. */
+function draftKey(root: string): string {
+  return `lattice.git.draft:${root}`;
+}
+
 const NON_MUTATION_METHODS = new Set<string>([
+  GIT_METHODS.saveDraft,
   GIT_METHODS.init,
   GIT_METHODS.state,
   GIT_METHODS.log,
@@ -632,6 +749,7 @@ const NON_MUTATION_METHODS = new Set<string>([
   GIT_METHODS.remotes,
   GIT_METHODS.openFile,
   GIT_METHODS.branchesContaining,
+  GIT_METHODS.commitSignature,
   GIT_METHODS.resolveRevision,
   GIT_METHODS.rebasePlan,
   GIT_METHODS.createPatch,
@@ -642,6 +760,7 @@ const NON_MUTATION_METHODS = new Set<string>([
   GIT_METHODS.consoleLog,
   GIT_METHODS.consoleClear,
   GIT_METHODS.resolveTheme,
+  GIT_METHODS.insights,
   GIT_METHODS.copy,
   GIT_METHODS.input,
   GIT_METHODS.confirm,
@@ -651,6 +770,16 @@ const NON_MUTATION_METHODS = new Set<string>([
 
 function isMutation(method: string): boolean {
   return !NON_MUTATION_METHODS.has(method);
+}
+
+/** The current and the former names of files. */
+/** The commits that a change to these ones writes again. */
+function rewritten(...shas: string[]): { ranges: string[][] } {
+  return { ranges: shas.map((sha) => ['HEAD', '--not', `${assertSha(sha)}^@`]) };
+}
+
+function pathsOf(entries: { path: string; origPath?: string }[]): string[] {
+  return entries.flatMap(({ path, origPath }) => (origPath ? [path, origPath] : [path]));
 }
 
 function isRemoteSync(method: string): boolean {

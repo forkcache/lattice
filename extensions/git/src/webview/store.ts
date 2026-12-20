@@ -19,6 +19,7 @@ import type {
   GitRebasePlan,
   GitRebasePlanParams,
   GitReflogEntry,
+  GitInsights,
   GitRepoState,
   GitSaveFileResult,
   GitStashEntry,
@@ -27,6 +28,8 @@ import type {
 } from '@lattice/protocol';
 import { GIT_METHODS, normalizeAutoFetchConfig, normalizeUiConfig } from '@lattice/protocol';
 import { bridge, errorDetail, type ToastItem } from '@lattice/ui/core';
+import { carrySelection, sameDiff } from './diffSelection';
+import { remainingMessage, restoreDraft, typedMessage } from './draft';
 import { configureDates, fileName, shortSha } from './format';
 import { historySignature, repoSignature } from './stateSignature';
 
@@ -50,6 +53,7 @@ export type GitTab =
   | { id: string; kind: 'blame'; title: string; closable: true; path: string }
   | { id: string; kind: 'history'; title: string; closable: true; path: string }
   | { id: 'reflog'; kind: 'reflog'; title: string; closable: true }
+  | { id: 'insights'; kind: 'insights'; title: string; closable: true }
   | {
       id: string;
       kind: 'compare';
@@ -79,9 +83,14 @@ export interface GitLogFilter {
   sort: 'topo' | 'date';
 }
 
+/** Filter bar fields; they apply together, not while typing. */
+export type GitFilterDraft = Omit<GitLogFilter, 'all' | 'branch' | 'unpushed'>;
+
 interface GitUiState {
   initialized: boolean;
   repo: GitRepoState | null;
+  /** Counts state events, for views that follow the working tree. */
+  revision: number;
   config: GitConfig;
   autoFetchStatus: GitAutoFetchStatus;
   version: string;
@@ -90,11 +99,19 @@ interface GitUiState {
   hasMore: boolean;
   logLimit: number;
   logFilter: GitLogFilter;
+  /** Filter bar input that is not applied yet. */
+  filterDraft: GitFilterDraft | null;
+  /** Text boxes that keep their content while another tab is open. */
+  logSearch: string;
+  refSearch: string;
+  consoleInput: string;
   selectedSha: string | null;
   selectedParent: string | null;
   commitFiles: GitCommitFile[];
   /** Branches containing the selected commit, keyed by sha. */
   containing: Record<string, GitContainingBranch[]>;
+  /** Signature letter of commits that were selected, keyed by sha. */
+  signatures: Record<string, string>;
   preview: { path: string; origPath?: string; sha: string; parent?: string } | null;
   previewDiff: FileDiff | null;
   previewLoading: boolean;
@@ -116,6 +133,10 @@ interface GitUiState {
   historyLoading: boolean;
   reflog: GitReflogEntry[] | null;
   reflogLoading: boolean;
+  insights: GitInsights | null;
+  insightsLoading: boolean;
+  /** Commits of the open rebase dialog. */
+  rebasePlan: GitRebasePlan | null;
   stashEntries: GitStashEntry[];
   worktrees: GitWorktree[];
   consoleEntries: GitConsoleEntry[];
@@ -136,9 +157,13 @@ interface GitUiState {
   applyState(state: GitRepoState): void;
   loadLog(patch?: Partial<GitLogFilter>): Promise<void>;
   loadMore(): Promise<void>;
-  selectCommit(sha: string, parent?: string): Promise<void>;
+  setFilterDraft(draft: GitFilterDraft): void;
+  setText(field: 'logSearch' | 'refSearch' | 'consoleInput', value: string): void;
+  /** `delay` waits before loading the details, so holding an arrow key loads only the last commit. */
+  selectCommit(sha: string, parent?: string, delay?: number): Promise<void>;
   clearCommit(): void;
   loadContaining(sha: string): Promise<void>;
+  loadSignature(sha: string): Promise<void>;
   previewCommitFile(params: { path: string; origPath?: string; sha: string; parent?: string }): Promise<void>;
   closePreview(): void;
   openDiffTab(params: {
@@ -156,6 +181,10 @@ interface GitUiState {
   openBlame(path: string): Promise<void>;
   openHistory(path: string): Promise<void>;
   openReflog(): Promise<void>;
+  openInsights(): void;
+  loadInsights(): Promise<void>;
+  /** Shows the commits of one person in the log. */
+  showAuthor(email: string): Promise<void>;
   openCompare(params: { base: string; head?: string; workingTree?: boolean }): void;
   openConsole(): Promise<void>;
   loadConsole(): Promise<void>;
@@ -170,11 +199,13 @@ interface GitUiState {
   handleOpenView(view: GitOpenViewPayload): Promise<void>;
   goToRevision(input: string): Promise<void>;
   setMessage(message: string): void;
+  /** Puts an earlier message in the box; the typed one can be brought back. */
+  replaceMessage(message: string): void;
   setAmend(value: boolean): void;
   setSignoff(value: boolean): void;
   setAuthor(value: string): void;
   setRunHooks(value: boolean): void;
-  toast(kind: ToastItem['kind'], message: string, detail?: string): void;
+  toast(kind: ToastItem['kind'], message: string, detail?: string, action?: ToastItem['action']): void;
   dismissToast(id: string): void;
   setBusy(value: string | null): void;
   setHunks(ids: string[]): void;
@@ -219,7 +250,8 @@ interface GitUiState {
   fixupCommit(sha: string, target: string): Promise<void>;
   squashCommits(shas: string[], suggestedMessage: string): Promise<void>;
   dropCommits(shas: string[]): Promise<void>;
-  rebasePlan(params: GitRebasePlanParams): Promise<GitRebasePlan | null>;
+  openRebase(params: GitRebasePlanParams): Promise<void>;
+  closeRebase(): void;
   interactiveRebase(params: GitInteractiveRebaseParams): Promise<void>;
   continueOperation(): Promise<void>;
   skipOperation(): Promise<void>;
@@ -227,7 +259,7 @@ interface GitUiState {
   createTag(sha?: string): Promise<void>;
   deleteTag(name: string): Promise<void>;
   stashPush(includeUntracked?: boolean): Promise<void>;
-  stashAction(action: 'pop' | 'apply' | 'drop', index: number): Promise<void>;
+  stashAction(action: 'pop' | 'apply' | 'drop', entry: GitStashEntry | undefined): Promise<void>;
   addWorktree(branchName?: string): Promise<void>;
   removeWorktree(path: string): Promise<void>;
   createPatch(params: Pick<GitPatchParams, 'scope' | 'sha' | 'paths'>, mode: 'copy' | 'save'): Promise<void>;
@@ -237,8 +269,6 @@ interface GitUiState {
   copy(text: string, message?: string): Promise<void>;
   input(prompt: string, value?: string): Promise<string | null>;
 }
-
-const persisted = bridge.getState<{ message?: string }>() ?? {};
 
 /**
  * The window opens on the active branch and only its unpushed commits;
@@ -261,7 +291,9 @@ const LOG_PAGE = 300;
 
 /** Monotonic request ids so a slow response never overwrites a newer one. */
 let logRequestSeq = 0;
+let commitRequestSeq = 0;
 let changesRequestSeq = 0;
+let diffRequestSeq = 0;
 let consoleRequestSeq = 0;
 let historyGeneration = 0;
 
@@ -287,21 +319,21 @@ function normalizeConfig(input: Partial<GitConfig> | undefined): GitConfig {
   };
 }
 
-export const useGit = create<GitUiState>((set, get) => ({
-  initialized: false,
-  repo: null,
-  config: normalizeConfig(undefined),
-  autoFetchStatus: EMPTY_AUTO_FETCH_STATUS,
-  version: '',
+/** Everything that belongs to one repository, as it is when that repository opens. */
+const REPO_DEFAULTS = {
   log: [],
   logLoading: false,
   hasMore: false,
-  logLimit: 2000,
   logFilter: UNPUSHED_FILTER,
+  filterDraft: null,
+  logSearch: '',
+  refSearch: '',
+  consoleInput: '',
   selectedSha: null,
   selectedParent: null,
   commitFiles: [],
   containing: {},
+  signatures: {},
   commitFilesLoading: false,
   preview: null,
   previewDiff: null,
@@ -327,31 +359,49 @@ export const useGit = create<GitUiState>((set, get) => ({
   historyLoading: false,
   reflog: null,
   reflogLoading: false,
+  insights: null,
+  insightsLoading: false,
+  rebasePlan: null,
   stashEntries: [],
   worktrees: [],
   consoleEntries: [],
   consoleLoading: false,
-  busy: null,
-  message: persisted.message ?? '',
+  message: '',
   amend: false,
-  signoff: false,
   author: '',
+} satisfies Partial<GitUiState>;
+
+export const useGit = create<GitUiState>((set, get) => ({
+  ...REPO_DEFAULTS,
+  initialized: false,
+  repo: null,
+  revision: 0,
+  config: normalizeConfig(undefined),
+  autoFetchStatus: EMPTY_AUTO_FETCH_STATUS,
+  version: '',
+  logLimit: 2000,
+  busy: null,
+  signoff: false,
   runHooks: true,
   toasts: [],
 
   init(payload) {
     const config = normalizeConfig(payload.config);
-    const template = payload.state?.commitTemplate ?? '';
+    const { initialized, repo } = get();
+    const opened = !initialized || repo?.root !== payload.state?.root;
+    if (opened) {
+      historyGeneration += 1;
+      unusedAnswers.clear();
+    }
     set({
+      ...(opened ? { ...REPO_DEFAULTS, ...restoreDraft(payload.state, payload.draft) } : {}),
       initialized: true,
       repo: payload.state,
       config,
       version: payload.version ?? '',
       logLimit: Math.min(config.logLimit, LOG_PAGE),
-      logFilter: { ...UNPUSHED_FILTER },
       runHooks: config.runHooks,
       autoFetchStatus: payload.autoFetch ?? EMPTY_AUTO_FETCH_STATUS,
-      ...(!get().message && template ? { message: template } : {}),
     });
     configureDates(config.ui.relativeDates);
     if (payload.state) {
@@ -397,6 +447,8 @@ export const useGit = create<GitUiState>((set, get) => ({
 
   applyState(state) {
     const current = get().repo;
+    set({ revision: get().revision + 1 });
+    followOpenDiff(get, set);
     if (current && repoSignature(current) === repoSignature(state)) return;
     const historyChanged = !current || historySignature(current) !== historySignature(state);
     if (historyChanged) historyGeneration += 1;
@@ -414,7 +466,12 @@ export const useGit = create<GitUiState>((set, get) => ({
     if (patch?.unpushed === true) merged.all = false;
     let filter = resolveLogFilter(merged, get().repo);
     const requestId = ++logRequestSeq;
-    set({ logFilter: filter, logLoading: true });
+    // A new filter replaces what the filter bar shows.
+    set({
+      logFilter: filter,
+      logLoading: true,
+      ...(patch?.author === undefined ? {} : { filterDraft: null }),
+    });
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const result = await bridge.request<GitLogResult>(GIT_METHODS.log, {
@@ -471,6 +528,14 @@ export const useGit = create<GitUiState>((set, get) => ({
     }
   },
 
+  setFilterDraft(draft) {
+    set({ filterDraft: draft });
+  },
+
+  setText(field, value) {
+    set({ [field]: value });
+  },
+
   async loadMore() {
     // One page at a time keeps the first paint quick on long histories.
     const nextLimit = Math.min(get().logLimit + LOG_PAGE, Math.max(1, get().config.logLimit), 20_000);
@@ -479,8 +544,10 @@ export const useGit = create<GitUiState>((set, get) => ({
     await get().loadLog();
   },
 
-  async selectCommit(sha, parent) {
+  async selectCommit(sha, parent, delay = 0) {
     const parentKey = parent ?? null;
+    const requestId = ++commitRequestSeq;
+    const isCurrent = () => requestId === commitRequestSeq && get().selectedSha === sha;
     set({
       selectedSha: sha,
       selectedParent: parentKey,
@@ -490,17 +557,20 @@ export const useGit = create<GitUiState>((set, get) => ({
       previewDiff: null,
       previewError: null,
     });
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (!isCurrent()) return;
+    }
     void get().loadContaining(sha);
+    void get().loadSignature(sha);
     try {
       const files = await bridge.request<GitCommitFile[]>(GIT_METHODS.commitFiles, {
         sha,
         parent: parent ?? undefined,
       });
-      if (get().selectedSha === sha && get().selectedParent === parentKey) {
-        set({ commitFiles: files, commitFilesLoading: false });
-      }
+      if (isCurrent()) set({ commitFiles: files, commitFilesLoading: false });
     } catch (error) {
-      if (get().selectedSha !== sha || get().selectedParent !== parentKey) return;
+      if (!isCurrent()) return;
       set({ commitFilesLoading: false });
       get().toast('error', 'Could not load commit files.', errorDetail(error));
     }
@@ -560,6 +630,15 @@ export const useGit = create<GitUiState>((set, get) => ({
       // Leave it uncached so selecting the commit again retries.
     }
   },
+  async loadSignature(sha) {
+    if (get().signatures[sha]) return;
+    try {
+      const signature = await bridge.request<string>(GIT_METHODS.commitSignature, { sha });
+      set((state) => ({ signatures: { ...state.signatures, [sha]: signature } }));
+    } catch {
+      // Leave it uncached so selecting the commit again retries.
+    }
+  },
   async openDiffTab(params) {
     const id = `diff:${params.scope}:${params.sha ?? ''}:${params.parent ?? ''}:${params.base ?? ''}:${params.workingTree ? 'WT' : (params.head ?? '')}:${params.path}`;
     ensureTab(set, get, {
@@ -596,6 +675,32 @@ export const useGit = create<GitUiState>((set, get) => ({
     const nextActive = (next[Math.max(0, index - 1)] ?? next[0])?.id ?? 'log';
     set({ tabs: next, activeTab: nextActive });
     loadTabData(get, set, nextActive);
+  },
+
+  openInsights() {
+    const tab = { id: 'insights', kind: 'insights', title: 'Insights', closable: true } as const;
+    set((state) => ({
+      activeTab: tab.id,
+      tabs: state.tabs.some((item) => item.id === tab.id) ? state.tabs : [...state.tabs, tab],
+    }));
+    void get().loadInsights();
+  },
+
+  async loadInsights() {
+    if (get().insightsLoading) return;
+    set({ insightsLoading: true });
+    try {
+      set({ insights: await bridge.request<GitInsights>(GIT_METHODS.insights) });
+    } catch (error) {
+      get().toast('error', 'Could not read the history.', errorDetail(error));
+    } finally {
+      set({ insightsLoading: false });
+    }
+  },
+
+  async showAuthor(email) {
+    set({ activeTab: 'log' });
+    await get().loadLog({ author: email, unpushed: false });
   },
 
   async openReflog() {
@@ -645,13 +750,13 @@ export const useGit = create<GitUiState>((set, get) => ({
 
   async runConsole(command) {
     if (!command.trim()) return;
-    set({ consoleLoading: true });
+    set({ consoleLoading: true, consoleInput: '' });
     try {
       await bridge.request<GitConsoleEntry>(GIT_METHODS.consoleRun, { command });
       await get().loadConsole();
       await get().refreshAll();
     } catch (error) {
-      set({ consoleLoading: false });
+      set({ consoleLoading: false, consoleInput: get().consoleInput || command });
       get().toast('error', 'Could not run the git command.', errorDetail(error));
     }
   },
@@ -662,20 +767,20 @@ export const useGit = create<GitUiState>((set, get) => ({
   },
 
   async reflogCheckout(entry) {
-    const name = await get().input(
-      'Create a branch at this reflog entry',
-      `restore/${entry.sha.slice(0, 7)}`,
-    );
-    if (!name) return;
-    const result = await get().runAction(GIT_METHODS.createBranch, {
-      name,
-      startPoint: entry.sha,
-      checkout: true,
+    const suggestion = `restore/${entry.sha.slice(0, 7)}`;
+    await askAndRun(get, 'Create a branch at this reflog entry', suggestion, async (name) => {
+      if (!name) return undefined;
+      const result = await get().runAction(GIT_METHODS.createBranch, {
+        name,
+        startPoint: entry.sha,
+        checkout: true,
+      });
+      if (result.ok) {
+        set({ activeTab: 'log' });
+        void get().loadLog({ all: true });
+      }
+      return result;
     });
-    if (result.ok) {
-      set({ activeTab: 'log' });
-      void get().loadLog({ all: true });
-    }
   },
 
   async openBlame(path) {
@@ -723,7 +828,6 @@ export const useGit = create<GitUiState>((set, get) => ({
   },
 
   async selectChangesFile(selection) {
-    const requestId = ++changesRequestSeq;
     set({
       changesSelection: selection,
       changesLoading: true,
@@ -731,23 +835,7 @@ export const useGit = create<GitUiState>((set, get) => ({
       changesSelectedHunks: [],
       lineSelection: {},
     });
-    try {
-      const diff = await bridge.request<FileDiff | null>(GIT_METHODS.fileDiff, {
-        path: selection.entry.path,
-        origPath: selection.entry.origPath,
-        scope: selection.scope,
-      });
-      if (requestId !== changesRequestSeq) return;
-      set({
-        changesDiff: diff,
-        changesLoading: false,
-        changesSelectedHunks: diff?.hunks.map((hunk) => hunk.id) ?? [],
-      });
-    } catch (error) {
-      if (requestId !== changesRequestSeq) return;
-      set({ changesLoading: false });
-      get().toast('error', 'Could not load the file diff.', errorDetail(error));
-    }
+    await loadChangesDiff(get, set);
   },
 
   clearChangesSelection() {
@@ -766,20 +854,17 @@ export const useGit = create<GitUiState>((set, get) => ({
     set({ containing: {} });
     try {
       const state = await bridge.request<GitRepoState>(GIT_METHODS.state);
-      set({ repo: state });
-      await get().loadLog();
-      await get().loadStash();
+      set({ repo: state, revision: get().revision + 1 });
       void get().loadWorktrees();
       const selection = get().changesSelection;
       if (selection) {
         const updated = state.entries.find(
           (entry) => entry.path === selection.entry.path && entryInScope(entry, selection.scope),
         );
-        if (updated) await get().selectChangesFile({ entry: updated, scope: selection.scope });
+        if (updated) set({ changesSelection: { entry: updated, scope: selection.scope } });
         else get().clearChangesSelection();
       }
-      const active = get().tabs.find((tab) => tab.id === get().activeTab);
-      if (active?.kind === 'diff') await loadDiffForTab(get, set, active.id);
+      await Promise.all([loadChangesDiff(get, set), get().loadLog(), get().loadStash()]);
     } catch (error) {
       get().toast('error', 'Could not refresh the repository.', errorDetail(error));
     }
@@ -789,8 +874,8 @@ export const useGit = create<GitUiState>((set, get) => ({
     if (view.kind === 'blame') await get().openBlame(view.path);
     else if (view.kind === 'history') await get().openHistory(view.path);
     else if (view.kind === 'commit') {
-      set({ activeTab: 'log' });
-      // Show every commit: a narrowed filter could hide the requested one.
+      // Show every commit: a search or filter could hide the requested one.
+      set({ activeTab: 'log', logSearch: '' });
       await get().loadLog({
         all: true,
         branch: null,
@@ -824,7 +909,15 @@ export const useGit = create<GitUiState>((set, get) => ({
 
   setMessage(message) {
     set({ message });
-    bridge.setState({ ...(bridge.getState<Record<string, unknown>>() ?? {}), message });
+  },
+  replaceMessage(message) {
+    const typed = typedMessage(get());
+    set({ message });
+    if (!typed.trim() || typed === message) return;
+    get().toast('info', 'Commit message replaced.', undefined, {
+      label: 'Undo',
+      run: () => set({ message: typed }),
+    });
   },
   setAmend(value) {
     set({ amend: value });
@@ -838,10 +931,11 @@ export const useGit = create<GitUiState>((set, get) => ({
   setRunHooks(value) {
     set({ runHooks: value });
   },
-  toast(kind, message, detail) {
+  toast(kind, message, detail, action) {
     set((state) => {
       // A retrying operation must not bury the view under identical cards.
       if (
+        !action &&
         state.toasts.some(
           (toast) => toast.kind === kind && toast.message === message && toast.detail === detail,
         )
@@ -849,7 +943,11 @@ export const useGit = create<GitUiState>((set, get) => ({
         return {};
       }
       const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      return { toasts: [...state.toasts, { id, kind, message, detail }].slice(-MAX_TOASTS) };
+      // Long enough to notice that something is missing.
+      const timeout = action && kind !== 'error' ? 30_000 : undefined;
+      return {
+        toasts: [...state.toasts, { id, kind, message, detail, action, timeout }].slice(-MAX_TOASTS),
+      };
     });
   },
   dismissToast(id) {
@@ -868,13 +966,20 @@ export const useGit = create<GitUiState>((set, get) => ({
   async runAction(method, params, success) {
     set({ busy: method });
     try {
-      const result = await bridge.request<GitActionResult>(method, params, 180_000);
+      const result = await bridge.request<GitActionResult>(method, params);
+      const { undo: token } = result;
+      const undo = token
+        ? {
+            label: 'Undo',
+            run: () => void get().runAction(GIT_METHODS.undo, { token }, 'Undone.'),
+          }
+        : undefined;
       if (!result.ok) {
         if (result.message !== 'Cancelled.') {
-          get().toast('error', result.message ?? 'Git command failed.', result.stderr);
+          get().toast('error', result.message ?? 'Git command failed.', result.stderr, undo);
         }
-      } else if (success) {
-        get().toast('success', success, result.message || undefined);
+      } else if (success || undo) {
+        get().toast('success', success ?? 'Done.', result.message || undefined, undo);
       }
       await get().refreshAll();
       return result;
@@ -911,31 +1016,33 @@ export const useGit = create<GitUiState>((set, get) => ({
       title: `Discard changes in “${fileName(entry.path)}”?`,
       detail:
         entry.status === 'untracked'
-          ? 'The untracked file will be deleted from disk.'
+          ? 'The new file is deleted from disk. You can undo this right afterwards.'
           : scope === 'worktree'
-            ? 'Unstaged changes will be permanently discarded.'
-            : 'Staged and unstaged changes will be permanently discarded.',
+            ? 'Its unstaged changes are discarded. You can undo this right afterwards.'
+            : 'Its staged and unstaged changes are discarded. You can undo this right afterwards.',
       confirmLabel: 'Discard',
     });
     if (!confirmed) return;
-    await get().runAction(GIT_METHODS.discard, {
-      path: entry.path,
-      origPath: entry.origPath,
-      scope,
-    });
-    get().clearChangesSelection();
+    await get().runAction(
+      GIT_METHODS.discard,
+      { path: entry.path, origPath: entry.origPath, scope },
+      `Discarded “${fileName(entry.path)}”.`,
+    );
   },
   async discardEntries(items) {
     if (items.length === 0) return;
-    await get().runAction(GIT_METHODS.discardMany, {
-      entries: items.map(({ entry, scope }) => ({
-        path: entry.path,
-        origPath: entry.origPath,
-        // A row from the Changes group only discards unstaged work; a staged row discards both.
-        scope: scope === 'staged' ? 'all' : 'worktree',
-      })),
-    });
-    get().clearChangesSelection();
+    await get().runAction(
+      GIT_METHODS.discardMany,
+      {
+        entries: items.map(({ entry, scope }) => ({
+          path: entry.path,
+          origPath: entry.origPath,
+          // A row from the Changes group only discards unstaged work; a staged row discards both.
+          scope: scope === 'staged' ? 'all' : 'worktree',
+        })),
+      },
+      `Discarded ${items.length} ${items.length === 1 ? 'file' : 'files'}.`,
+    );
   },
   async resolveConflict(path, side) {
     await get().runAction(
@@ -980,7 +1087,11 @@ export const useGit = create<GitUiState>((set, get) => ({
       get().toast('warning', 'Select at least one line.');
       return;
     }
-    const result = await get().runAction(GIT_METHODS.discardLines, { ...selection, hunks });
+    const result = await get().runAction(
+      GIT_METHODS.discardLines,
+      { ...selection, hunks },
+      'Discarded the selected lines.',
+    );
     if (result.ok) set({ lineSelection: {} });
   },
 
@@ -1001,21 +1112,25 @@ export const useGit = create<GitUiState>((set, get) => ({
     if (mode === 'discard') {
       const confirmed = await bridge.request<boolean>(GIT_METHODS.confirm, {
         title: 'Discard the selected hunks?',
-        detail: 'The selected changes will be removed from the working tree.',
+        detail: 'You can undo this right afterwards.',
         command: 'git apply --reverse (selected hunks)',
         confirmLabel: 'Discard',
       });
       if (!confirmed) return;
     }
-    await get().runAction(method, {
-      path: selection.path,
-      origPath: selection.origPath,
-      hunkIds,
-    });
+    const result = await get().runAction(
+      method,
+      { path: selection.path, origPath: selection.origPath, hunkIds },
+      mode === 'discard' ? 'Discarded the selected hunks.' : undefined,
+    );
+    // The picked hunks are gone; start over with the rest selected.
+    if (result.ok) set({ changesSelectedHunks: get().changesDiff?.hunks.map((hunk) => hunk.id) ?? [] });
   },
 
   async commit(push) {
-    const { message, amend, signoff, author, runHooks } = get();
+    const { amend, signoff, author, runHooks, busy } = get();
+    if (busy) return;
+    const message = typedMessage(get());
     if (!message.trim() && !amend) {
       get().toast('warning', 'Enter a commit message.');
       return;
@@ -1032,21 +1147,35 @@ export const useGit = create<GitUiState>((set, get) => ({
       },
       push ? 'Committed and pushed.' : 'Committed.',
     );
-    if (result.ok) {
+    if (result.committed) {
+      const template = get().repo?.commitTemplate ?? '';
       set({
-        message: get().repo?.commitTemplate ?? '',
-        amend: false,
+        message: remainingMessage(get().message, message, template),
+        ...(amend ? { amend: false } : {}),
       });
     }
   },
 
   async commitSelected(entries) {
     if (entries.length === 0) return;
-    let { message } = get();
+    const partly = entries.filter(
+      ({ index, worktree, status }) => index !== '.' && worktree !== '.' && status !== 'untracked',
+    );
+    if (partly.length > 0) {
+      const confirmed = await bridge.request<boolean>(GIT_METHODS.confirm, {
+        title: 'Commit unstaged changes too?',
+        detail: `Only partly staged: ${partly.map(({ path }) => fileName(path)).join(', ')}`,
+        confirmLabel: 'Commit',
+      });
+      if (!confirmed) return;
+    }
+    let message = typedMessage(get());
     if (!message.trim()) {
       const input = await get().input('Commit message', '');
       if (!input || !input.trim()) return;
       message = input;
+      // A failing hook must not cost the text.
+      set({ message });
     }
     const { signoff, author, runHooks } = get();
     const result = await get().runAction(
@@ -1060,7 +1189,10 @@ export const useGit = create<GitUiState>((set, get) => ({
       },
       `Committed ${entries.length} ${entries.length === 1 ? 'file' : 'files'}.`,
     );
-    if (result.ok) set({ message: get().repo?.commitTemplate ?? '' });
+    if (result.committed) {
+      const template = get().repo?.commitTemplate ?? '';
+      set({ message: remainingMessage(get().message, message, template) });
+    }
   },
 
   async checkout(ref) {
@@ -1077,12 +1209,14 @@ export const useGit = create<GitUiState>((set, get) => ({
     await get().runAction(GIT_METHODS.rebase, { ref: previous }, `Rebased ${ref} onto ${previous}.`);
   },
   async createBranch(startPoint) {
-    const name = await get().input('New branch name', '');
-    if (!name) return;
-    await get().runAction(
-      GIT_METHODS.createBranch,
-      { name, startPoint, checkout: true },
-      `Created branch ${name}.`,
+    await askAndRun(get, 'New branch name', '', async (name) =>
+      name
+        ? get().runAction(
+            GIT_METHODS.createBranch,
+            { name, startPoint, checkout: true },
+            `Created branch ${name}.`,
+          )
+        : undefined,
     );
   },
   async deleteBranch(name, remote, force) {
@@ -1103,9 +1237,16 @@ export const useGit = create<GitUiState>((set, get) => ({
     );
   },
   async renameBranch(from) {
-    const to = await get().input('Rename branch', from);
-    if (!to || to === from) return;
-    await get().runAction(GIT_METHODS.renameBranch, { from, to }, `Renamed branch to ${to}.`);
+    await askAndRun(
+      get,
+      'Rename branch',
+      from,
+      async (to) =>
+        to && to !== from
+          ? get().runAction(GIT_METHODS.renameBranch, { from, to }, `Renamed branch to ${to}.`)
+          : undefined,
+      from,
+    );
   },
   async merge(ref) {
     await get().runAction(GIT_METHODS.merge, { ref }, `Merged ${ref}.`);
@@ -1153,11 +1294,18 @@ export const useGit = create<GitUiState>((set, get) => ({
     );
   },
   async rewordCommit(sha, currentMessage, body) {
-    const subject = await get().input('Commit message', currentMessage);
-    if (!subject || subject === currentMessage) return;
-    // The dialog edits the subject line; a commit body stays untouched.
-    const message = body?.trim() ? `${subject}\n\n${body}` : subject;
-    await get().runAction(GIT_METHODS.rewordCommit, { sha, message }, 'Commit message updated.');
+    await askAndRun(
+      get,
+      'Commit message',
+      currentMessage,
+      async (subject) => {
+        if (!subject || subject === currentMessage) return undefined;
+        // The dialog edits the subject line; a commit body stays untouched.
+        const message = body?.trim() ? `${subject}\n\n${body}` : subject;
+        return get().runAction(GIT_METHODS.rewordCommit, { sha, message }, 'Commit message updated.');
+      },
+      sha,
+    );
   },
   async fixupCommit(sha, target) {
     await get().runAction(
@@ -1171,9 +1319,16 @@ export const useGit = create<GitUiState>((set, get) => ({
       get().toast('warning', 'Select at least two commits to squash.');
       return;
     }
-    const message = await get().input('Squash commit message', suggestedMessage);
-    if (!message || !message.trim()) return;
-    await get().runAction(GIT_METHODS.squashCommits, { shas, message }, 'Commits squashed.');
+    await askAndRun(
+      get,
+      'Squash commit message',
+      suggestedMessage,
+      async (message) =>
+        message.trim()
+          ? get().runAction(GIT_METHODS.squashCommits, { shas, message }, 'Commits squashed.')
+          : undefined,
+      shas.join(),
+    );
   },
   async dropCommits(shas) {
     if (shas.length === 0) return;
@@ -1183,16 +1338,22 @@ export const useGit = create<GitUiState>((set, get) => ({
       `Dropped ${shas.length} ${shas.length === 1 ? 'commit' : 'commits'}.`,
     );
   },
-  async rebasePlan(params) {
+  async openRebase(params) {
     try {
-      return await bridge.request<GitRebasePlan>(GIT_METHODS.rebasePlan, params);
+      const plan = await bridge.request<GitRebasePlan>(GIT_METHODS.rebasePlan, params);
+      if (plan.commits.length > 0) set({ rebasePlan: plan });
+      else get().toast('warning', 'There are no local commits to rebase from here.');
     } catch (error) {
       get().toast('error', 'Could not load the rebase plan.', errorDetail(error));
-      return null;
     }
   },
+  closeRebase() {
+    set({ rebasePlan: null });
+  },
   async interactiveRebase(params) {
-    await get().runAction(GIT_METHODS.interactiveRebase, params, 'Rebase finished.');
+    const result = await get().runAction(GIT_METHODS.interactiveRebase, params, 'Rebase finished.');
+    // Keep the edited plan unless it ran; one that stopped on a conflict has started.
+    if (result.ok || get().repo?.operation === 'rebase') get().closeRebase();
   },
   async continueOperation() {
     const operation = get().repo?.operation ?? 'operation';
@@ -1205,53 +1366,59 @@ export const useGit = create<GitUiState>((set, get) => ({
     await get().runAction(GIT_METHODS.reset, { sha, mode }, `Reset (${mode}) to ${shortSha(sha)}.`);
   },
   async createTag(sha) {
-    const name = await get().input('New tag name', '');
-    if (!name) return;
-    const message = await get().input('Tag message (leave empty for a lightweight tag)', '');
-    await get().runAction(
-      GIT_METHODS.createTag,
-      { name, sha, ...(message?.trim() ? { message: message.trim() } : {}) },
-      `Created tag ${name}.`,
+    await askAndRun(get, 'New tag name', '', async (name) =>
+      name
+        ? askAndRun(get, 'Tag message (leave empty for a lightweight tag)', '', (message) =>
+            get().runAction(
+              GIT_METHODS.createTag,
+              { name, sha, ...(message.trim() ? { message: message.trim() } : {}) },
+              `Created tag ${name}.`,
+            ),
+          )
+        : undefined,
     );
   },
   async deleteTag(name) {
     await get().runAction(GIT_METHODS.deleteTag, { name }, `Deleted tag ${name}.`);
   },
   async stashPush(includeUntracked) {
-    const message = await get().input('Stash message', '');
-    if (message === null) return;
-    await get().runAction(
-      GIT_METHODS.stash,
-      { action: 'push', message: message || undefined, includeUntracked: includeUntracked || undefined },
-      'Changes stashed.',
+    await askAndRun(get, 'Stash message', '', (message) =>
+      get().runAction(
+        GIT_METHODS.stash,
+        { action: 'push', message: message || undefined, includeUntracked: includeUntracked || undefined },
+        'Changes stashed.',
+      ),
     );
   },
-  async stashAction(action, index) {
+  async stashAction(action, entry) {
+    if (!entry) return;
     const label =
       action === 'pop'
         ? 'Applied and dropped stash.'
         : action === 'apply'
           ? 'Applied stash.'
           : 'Dropped stash.';
-    await get().runAction(GIT_METHODS.stash, { action, index }, label);
+    await get().runAction(GIT_METHODS.stash, { action, sha: entry.sha }, label);
   },
   async addWorktree(branchName) {
-    let branch = branchName?.trim() ?? '';
-    if (!branch) {
-      const value = await get().input('Branch name for the new worktree', '');
-      if (!value) return;
-      branch = value.trim();
+    const add = async (branch: string): Promise<GitActionResult> => {
+      const exists = get().repo?.refs.some((ref) => ref.kind === 'local' && ref.name === branch);
+      const folder = await bridge.request<string | null>(GIT_METHODS.pickFolder, {
+        title: 'Choose a folder for the worktree',
+      });
+      if (!folder) return { ok: false, message: 'Cancelled.' };
+      return get().runAction(
+        GIT_METHODS.worktreeAdd,
+        { path: folder, branch, create: !exists },
+        `Worktree ready at ${folder}.`,
+      );
+    };
+    if (branchName) await add(branchName);
+    else {
+      await askAndRun(get, 'Branch name for the new worktree', '', async (name) =>
+        name.trim() ? add(name.trim()) : undefined,
+      );
     }
-    const exists = get().repo?.refs.some((ref) => ref.kind === 'local' && ref.name === branch);
-    const folder = await bridge.request<string | null>(GIT_METHODS.pickFolder, {
-      title: 'Choose a folder for the worktree',
-    });
-    if (!folder) return;
-    await get().runAction(
-      GIT_METHODS.worktreeAdd,
-      { path: folder, branch, create: !exists },
-      `Worktree ready at ${folder}.`,
-    );
   },
   async removeWorktree(path) {
     await get().runAction(GIT_METHODS.worktreeRemove, { path }, 'Worktree removed.');
@@ -1285,7 +1452,7 @@ export const useGit = create<GitUiState>((set, get) => ({
   async applyPatch() {
     set({ busy: GIT_METHODS.applyPatch });
     try {
-      const result = await bridge.request<GitApplyPatchResult>(GIT_METHODS.applyPatch, {}, 180_000);
+      const result = await bridge.request<GitApplyPatchResult>(GIT_METHODS.applyPatch);
       if (result.cancelled) return;
       if (!result.ok) {
         if (result.message !== 'Cancelled.') {
@@ -1302,15 +1469,15 @@ export const useGit = create<GitUiState>((set, get) => ({
     }
   },
   async addRemote() {
-    const name = await get().input('Remote name', 'origin');
-    if (!name || !name.trim()) return;
-    const url = await get().input(`URL for remote “${name.trim()}”`, '');
-    if (!url || !url.trim()) return;
-    await get().runAction(
-      GIT_METHODS.addRemote,
-      { name: name.trim(), url: url.trim() },
-      `Added remote ${name.trim()}.`,
-    );
+    await askAndRun(get, 'Remote name', 'origin', async (input) => {
+      const name = input.trim();
+      if (!name) return undefined;
+      return askAndRun(get, `URL for remote “${name}”`, '', async (url) =>
+        url.trim()
+          ? get().runAction(GIT_METHODS.addRemote, { name, url: url.trim() }, `Added remote ${name}.`)
+          : undefined,
+      );
+    });
   },
   async openInEditor(path, sha, revision) {
     await bridge.request(GIT_METHODS.openFile, {
@@ -1378,8 +1545,30 @@ function lineHunkSelections(lines: Record<string, number[]>): Array<{ hunkId: st
     .map(([hunkId, indexes]) => ({ hunkId, lines: indexes }));
 }
 
+/** Answers to prompts whose action did not finish, by prompt and target. */
+const unusedAnswers = new Map<string, string>();
+
+/** Asks for text and runs an action with it. If the action fails, the next prompt starts with that text. */
+async function askAndRun(
+  get: () => GitUiState,
+  prompt: string,
+  value: string,
+  run: (text: string) => Promise<GitActionResult | undefined>,
+  target = '',
+): Promise<GitActionResult> {
+  const key = `${prompt}\n${target}`;
+  const text = await get().input(prompt, unusedAnswers.get(key) ?? value);
+  if (text === null) return { ok: false, message: 'Cancelled.' };
+  const result = await run(text);
+  if (result && !result.ok) unusedAnswers.set(key, text);
+  else unusedAnswers.delete(key);
+  return result ?? { ok: true };
+}
+
 /** A file is in the staged group when its index moved, in the worktree group otherwise. */
 export function entryInScope(entry: GitStatusEntry, scope: 'worktree' | 'staged'): boolean {
+  // A conflict has entries in the index, but nothing of it is staged.
+  if (entry.conflicted) return scope === 'worktree';
   return scope === 'staged' ? entry.index !== '.' : entry.worktree !== '.' || entry.status === 'untracked';
 }
 
@@ -1398,14 +1587,60 @@ function ensureTab(
   set({ activeTab: tab.id });
 }
 
+/** Loads the selected file's diff. A reload keeps the diff on screen and what was picked in it. */
+async function loadChangesDiff(
+  get: () => GitUiState,
+  set: (partial: Partial<GitUiState>) => void,
+): Promise<void> {
+  const selection = get().changesSelection;
+  if (!selection) return;
+  const requestId = ++changesRequestSeq;
+  try {
+    const diff = await bridge.request<FileDiff | null>(GIT_METHODS.fileDiff, {
+      path: selection.entry.path,
+      origPath: selection.entry.origPath,
+      scope: selection.scope,
+    });
+    if (requestId !== changesRequestSeq) return;
+    const { changesDiff, changesLoading, changesSelectedHunks, lineSelection } = get();
+    if (!changesLoading && sameDiff(changesDiff, diff)) return;
+    const picked = carrySelection(changesDiff, diff, { hunks: changesSelectedHunks, lines: lineSelection });
+    set({
+      changesDiff: diff,
+      changesLoading: false,
+      changesSelectedHunks: picked.hunks,
+      lineSelection: picked.lines,
+    });
+  } catch (error) {
+    // A failed reload keeps the old diff; the host refuses to apply an out-of-date one.
+    if (requestId !== changesRequestSeq || !get().changesLoading) return;
+    set({ changesLoading: false });
+    get().toast('error', 'Could not load the file diff.', errorDetail(error));
+  }
+}
+
+/**
+ * Reloads the diff on screen after a state event. Editing a file that is already
+ * modified leaves the file list as it was, so the event itself is the only sign.
+ */
+function followOpenDiff(get: () => GitUiState, set: (partial: Partial<GitUiState>) => void): void {
+  const { activeTab, tabs } = get();
+  if (activeTab === 'changes') void loadChangesDiff(get, set);
+  const tab = tabs.find((item) => item.id === activeTab);
+  if (tab?.kind === 'diff' && tab.scope !== 'commit') void loadDiffForTab(get, set, tab.id, true);
+}
+
 async function loadDiffForTab(
   get: () => GitUiState,
   set: (partial: Partial<GitUiState>) => void,
   id: string,
+  reload = false,
 ): Promise<void> {
   const tab = get().tabs.find((item) => item.id === id);
   if (!tab || tab.kind !== 'diff') return;
-  set({ diffLoading: true, diffError: null });
+  const requestId = ++diffRequestSeq;
+  if (!reload) set({ diffLoading: true, diffError: null });
+  const isCurrent = () => requestId === diffRequestSeq && get().activeTab === id;
   try {
     const diff = await bridge.request<FileDiff | null>(GIT_METHODS.fileDiff, {
       path: tab.path,
@@ -1417,17 +1652,15 @@ async function loadDiffForTab(
       head: tab.head,
       workingTree: tab.workingTree,
     });
-    if (get().activeTab === id) {
-      set({
-        diff,
-        diffLoading: false,
-        selectedHunks: diff?.hunks.map((hunk) => hunk.id) ?? [],
-      });
-    }
+    if (!isCurrent() || (!get().diffLoading && sameDiff(get().diff, diff))) return;
+    set({
+      diff,
+      diffLoading: false,
+      diffError: null,
+      selectedHunks: diff?.hunks.map((hunk) => hunk.id) ?? [],
+    });
   } catch (error) {
-    if (get().activeTab === id) {
-      set({ diffLoading: false, diffError: errorDetail(error) });
-    }
+    if (isCurrent() && get().diffLoading) set({ diffLoading: false, diffError: errorDetail(error) });
   }
 }
 
@@ -1440,7 +1673,9 @@ function focusTab(get: () => GitUiState, set: (partial: Partial<GitUiState>) => 
 function loadTabData(get: () => GitUiState, set: (partial: Partial<GitUiState>) => void, id: string): void {
   const tab = get().tabs.find((item) => item.id === id);
   if (!tab) return;
-  if (tab.kind === 'diff') {
+  if (tab.kind === 'changes') {
+    void loadChangesDiff(get, set);
+  } else if (tab.kind === 'diff') {
     void loadDiffForTab(get, set, id);
   } else if (tab.kind === 'blame') {
     void loadBlameForTab(get, set, tab);

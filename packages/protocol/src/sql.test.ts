@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { quoteIdent, splitSqlStatements, statementAtOffset } from './sql';
+import { quoteIdent, redactPasswords, returnsRows, splitSqlStatements, statementAtOffset } from './sql';
 
 describe('splitSqlStatements', () => {
   it('splits simple statements and trims the terminator', () => {
@@ -17,6 +17,11 @@ SELECT 2 /* block ; comment */;`;
       `SELECT 'a;b' AS "x;y"`,
       '-- a ; comment\nSELECT 2 /* block ; comment */',
     ]);
+  });
+
+  it('keeps the actions of a rule together', () => {
+    const rule = 'create rule r as on insert to a do also (delete from b; delete from c)';
+    expect(splitSqlStatements(`${rule}; select 1`).map((item) => item.text)).toEqual([rule, 'select 1']);
   });
 
   it('handles escaped quotes in standard and E strings', () => {
@@ -44,6 +49,17 @@ SELECT 1;`;
     expect(result[0]!.text).toContain('SELECT 1');
   });
 
+  it('never cuts the body of a trigger or routine', () => {
+    const trigger =
+      "CREATE TRIGGER t AFTER DELETE ON a BEGIN DELETE FROM b WHERE id = CASE WHEN old.id > 0 THEN old.id ELSE 'x;y' END; DELETE FROM c; END";
+    for (const dialect of ['sqlite', 'postgres'] as const) {
+      const result = splitSqlStatements(`${trigger};\nselect 1;`, dialect);
+      expect(result.map((item) => item.text)).toEqual([trigger, 'select 1']);
+    }
+    expect(splitSqlStatements('create table trigger (begin date); drop table x;')).toHaveLength(2);
+    expect(splitSqlStatements('select [a;b] from `c;d`; select 2', 'sqlite')).toHaveLength(2);
+  });
+
   it('drops comment-only fragments and returns offsets', () => {
     const sql = '-- only a comment\nSELECT 42; -- trailing';
     const result = splitSqlStatements(sql);
@@ -59,6 +75,56 @@ describe('statementAtOffset', () => {
     expect(statementAtOffset(sql, 3)!.text).toBe('SELECT 1');
     expect(statementAtOffset(sql, sql.indexOf('SELECT 2'))!.text).toBe('SELECT 2');
     expect(statementAtOffset(sql, sql.length)!.text).toBe('SELECT 3');
+  });
+
+  it('keeps the statement when the cursor sits right after its semicolon', () => {
+    const sql = 'select * from a;\ndelete from t;';
+    expect(statementAtOffset(sql, sql.indexOf(';') + 1)!.text).toBe('select * from a');
+    expect(statementAtOffset(sql, sql.indexOf('delete'))!.text).toBe('delete from t');
+  });
+});
+
+describe('returnsRows', () => {
+  it('accepts queries behind comments and parentheses', () => {
+    for (const sql of [
+      'select 1',
+      '-- all\nselect 1',
+      '/* a */ (select 1)',
+      'with a as (select 1) table a',
+      'table t',
+      'values (1)',
+    ])
+      expect(returnsRows(sql), sql).toBe(true);
+  });
+
+  it('rejects statements that write', () => {
+    for (const sql of [
+      'delete from t',
+      'with d as (delete from t returning *) select * from d',
+      'select * into b from a',
+      'explain select 1',
+    ])
+      expect(returnsRows(sql), sql).toBe(false);
+  });
+});
+
+describe('redactPasswords', () => {
+  it('hides passwords of roles and servers only', () => {
+    expect(redactPasswords("select 1; alter role app with password 'it''s';")).toBe(
+      'select 1; alter role app with password <hidden>;',
+    );
+    expect(redactPasswords("create subscription s connection 'host=a password=pw dbname=b'")).toBe(
+      "create subscription s connection 'host=a password=<hidden> dbname=b'",
+    );
+    for (const secret of ['$$pw$$', '$a$p$w$a$', "U&'pw'", "E'p\\'w'"]) {
+      expect(redactPasswords(`do $do$ begin create role a password ${secret}; end $do$`)).toBe(
+        'do $do$ begin create role a password <hidden>; end $do$',
+      );
+    }
+    expect(redactPasswords("select dblink_connect('password=''p w'' host=a')")).not.toContain('p w');
+    expect(redactPasswords("select f('postgres://a:pw@b/c')")).toBe("select f('postgres://a:<hidden>@b/c')");
+    const plain = "update users set password = 'x' where id = 1";
+    expect(redactPasswords(plain)).toBe(plain);
   });
 });
 

@@ -1,6 +1,5 @@
+import type { DbKind } from './kinds';
 import type { UiConfig } from './ui';
-
-export type DbKind = 'postgres' | 'redis';
 
 export type PgSslMode = 'disable' | 'prefer' | 'require' | 'verify-full';
 
@@ -22,8 +21,11 @@ export interface ConnectionProfile {
   scope?: ConnectionScope;
   /** Sidebar glyph; unset falls back to the database kind's icon. */
   icon?: ConnectionGroupIcon;
+  /** Empty for a database that is a file. */
   host: string;
   port: number;
+  /** Path of a SQLite database. */
+  file?: string;
   database?: string;
   /** Redis logical database index (0-15 by default). */
   redisDatabase?: number;
@@ -37,6 +39,12 @@ export interface ConnectionProfile {
   connectTimeoutMs?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Names the database behind a profile, to tell it from another one. */
+export function connectionTarget(profile: ConnectionProfile): string {
+  const { kind, host, port, file, database, redisDatabase } = profile;
+  return JSON.stringify([kind, host, port, file, database, redisDatabase]);
 }
 
 export interface ConnectionSummary {
@@ -134,6 +142,9 @@ export interface DbInitPayload {
   groups: ConnectionGroup[];
   saved: SavedQuery[];
   lastConnectionId?: string;
+  session?: DbSession;
+  /** Transactions that ended because the window was loaded again. */
+  rolledBack?: number;
   version?: string;
   /** Name of the open folder, when the window has one; unset in a bare window. */
   workspace?: string;
@@ -148,6 +159,66 @@ export interface SaveConnectionParams {
 
 export interface ConnectParams {
   id: string;
+  /** Ends the current connection first, with every transaction open on it. */
+  reconnect?: boolean;
+}
+
+export interface ConnectResult {
+  state: ConnectionState;
+  catalog?: DbCatalog;
+  redisDatabases?: RedisDatabaseInfo[];
+  /** Where the open connection leads to, see `connectionTarget`. */
+  target: string;
+}
+
+/** A pending change of one table cell, with the value it replaces. */
+export interface CellEdit {
+  value: string | null;
+  original: string | null;
+}
+
+export type TableFilter = { column: string; op: 'eq'; value: string };
+
+/** Text that is being edited, and what it was when the edit began. */
+export interface TextDraft {
+  text: string;
+  original: string;
+}
+
+/**
+ * A tab as it is stored, so that unsaved work survives a closed or reloaded window. `target` is where
+ * its connection led to, because another window may change that.
+ */
+export type SavedTab = { id: string; title: string; connectionId: string; target?: string } & (
+  | { kind: 'console'; sql: string; mode: 'auto' | 'manual' }
+  | {
+      kind: 'table';
+      schema: string;
+      table: string;
+      offset: number;
+      filters?: TableFilter[];
+      orderBy?: { column: string; direction: 'asc' | 'desc' }[];
+      edits: Record<string, Record<string, CellEdit>>;
+      inserts: { id: string; values: Record<string, string | null> }[];
+      deletes: Record<string, Record<string, string | null>>;
+    }
+  | {
+      kind: 'redis';
+      db: number;
+      filter: string;
+      typeFilter: string;
+      selectedKey: string | null;
+      draft: TextDraft | null;
+      fields: Record<string, TextDraft>;
+    }
+  | { kind: 'redis-console'; db: number; command: string }
+);
+
+export interface DbSession {
+  tabs: SavedTab[];
+  activeTabId: string | null;
+  /** Consoles that were closed with text in them, newest first. */
+  closed: SavedTab[];
 }
 
 export interface CommitTransactionParams {
@@ -155,10 +226,17 @@ export interface CommitTransactionParams {
   sessionId: string;
 }
 
+/** How a commit or rollback ended. A failed commit may leave the transaction open. */
+export interface TransactionResult {
+  transactionOpen: boolean;
+  error?: string;
+}
+
 export interface ExportParams {
   filename: string;
   format: 'csv' | 'json' | 'sql';
-  table?: string;
+  /** Schema and table the rows come from, for INSERT statements. */
+  table?: string[];
   columns: QueryColumn[];
   rows: (string | null)[][];
 }
@@ -259,6 +337,8 @@ export interface DbSearchHit {
   column: string;
   /** Primary-key values, used to open the row; null when the table has no key. */
   key: Record<string, string> | null;
+  /** Text of the matched column. */
+  value: string;
   preview: Array<{ column: string; value: string | null }>;
 }
 
@@ -313,7 +393,10 @@ export interface QueryResult {
 export interface QueryResponse {
   results: QueryResult[];
   durationMs: number;
+  /** A transaction waits for commit or rollback, also when the user typed `begin` in auto mode. */
   transactionOpen?: boolean;
+  /** Set instead of a thrown error, so the window still learns whether a transaction is open. */
+  error?: string;
 }
 
 export interface ExecuteParams {
@@ -369,6 +452,8 @@ export interface PendingEdit {
   rowId?: string;
   values?: Record<string, string | null>;
   changes?: Record<string, string | null>;
+  /** What the user saw: the changed columns, or the whole row to delete. The save is refused when it differs. */
+  original?: Record<string, string | null>;
 }
 
 export interface EditPreview {
@@ -407,15 +492,11 @@ export interface RedisKeyInfo {
 
 export interface RedisScanParams {
   connectionId: string;
+  db: number;
   cursor?: string;
   match?: string;
   type?: string;
   count?: number;
-}
-
-export interface RedisSelectParams {
-  connectionId: string;
-  db: number;
 }
 
 export interface RedisScanResult {
@@ -442,10 +523,14 @@ export interface RedisValue {
   data: RedisValueData;
   cursor?: string;
   truncated: boolean;
+  /** Holds bytes that are not text; writing the shown value back would corrupt them. */
+  binary?: boolean;
 }
 
 export interface RedisCommandParams {
   connectionId: string;
+  /** Database the prompt shows. */
+  db: number;
   argv: string[];
 }
 
@@ -453,42 +538,47 @@ export interface RedisCommandResult {
   type: string;
   value: unknown;
   durationMs: number;
-}
-
-export interface RedisTtlParams {
-  connectionId: string;
-  key: string;
-  ttl: number;
+  /** Database the console is in after the command. */
+  db: number;
 }
 
 export interface RedisKeyParams {
   connectionId: string;
+  db: number;
   key: string;
 }
 
-export interface RedisRenameParams {
-  connectionId: string;
-  key: string;
+export interface RedisTtlParams extends RedisKeyParams {
+  ttl: number;
+}
+
+export interface RedisRenameParams extends RedisKeyParams {
   newKey: string;
 }
 
-export interface RedisSaveParams {
-  connectionId: string;
-  key: string;
-  data: RedisValueData;
+export interface RedisSaveParams extends RedisKeyParams {
+  value: string;
+  /** The text the user edited; the save is refused when the key has changed since. */
+  expected: string;
   ttl?: number;
 }
 
-/** One granular edit inside an existing Redis collection. */
+/**
+ * One granular edit inside an existing Redis collection. `expected` is the value on screen: an edit
+ * is refused when the key holds another one by now. The `Add` edits never overwrite.
+ */
 export type RedisEdit =
-  | { op: 'hashSet'; key: string; field: string; value: string }
+  | { op: 'hashAdd'; key: string; field: string; value: string }
+  | { op: 'hashSet'; key: string; field: string; value: string; expected: string }
   | { op: 'hashDelete'; key: string; field: string }
-  | { op: 'listSet'; key: string; index: number; value: string }
+  | { op: 'listSet'; key: string; index: number; value: string; expected: string }
   | { op: 'listPush'; key: string; value: string; position: 'head' | 'tail' }
-  | { op: 'listRemove'; key: string; index: number }
+  | { op: 'listRemove'; key: string; index: number; expected: string }
   | { op: 'setAdd'; key: string; member: string }
+  | { op: 'setReplace'; key: string; member: string; next: string }
   | { op: 'setRemove'; key: string; member: string }
-  | { op: 'zsetSet'; key: string; member: string; score: number }
+  | { op: 'zsetAdd'; key: string; member: string; score: number }
+  | { op: 'zsetSet'; key: string; member: string; score: number; expected: string }
   | { op: 'zsetRemove'; key: string; member: string };
 
 export interface ValueLookupParams {
@@ -499,20 +589,15 @@ export interface ValueLookupParams {
   limit?: number;
 }
 
-export interface RedisDuplicateParams {
-  connectionId: string;
-  key: string;
-}
-
 export interface RedisEditParams {
   connectionId: string;
+  db: number;
   edit: RedisEdit;
 }
 
 export interface RedisDatabaseInfo {
   index: number;
   keys: number;
-  current: boolean;
 }
 
 /** A key found while scanning every logical database of one server. */
@@ -537,4 +622,31 @@ export interface RedisSearchAllResult {
   /** True when the hit or time budget stopped the scan early. */
   truncated: boolean;
   durationMs: number;
+}
+
+/** A connection found in another client. Its password stays in the host. */
+export interface ImportEntry {
+  key: string;
+  name: string;
+  kind: DbKind;
+  /** Server and database, or the file. */
+  target: string;
+  hasPassword: boolean;
+  /** Already saved here. */
+  exists: boolean;
+}
+
+export interface ImportSource {
+  label: string;
+  entries: ImportEntry[];
+  /** Connections that cannot be used here, with the reason. */
+  skipped: { name: string; reason: string }[];
+}
+
+export interface ImportResultSummary {
+  imported: number;
+  withoutPassword: number;
+  failed: { name: string; reason: string }[];
+  connections: ConnectionSummary[];
+  groups: ConnectionGroup[];
 }

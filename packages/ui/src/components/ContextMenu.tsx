@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useEscapeKey } from '../useEscapeKey';
 import { Icon, type IconName } from './Icon';
 
 export type MenuEntry =
@@ -99,6 +100,7 @@ export function ContextMenu({
   useLayoutEffect(() => {
     ref.current?.focus();
     setActive(enabledIndexes[0] ?? -1);
+    // oxlint-disable-next-line react/exhaustive-deps -- only when the menu opens
   }, []);
 
   useLayoutEffect(() => {
@@ -120,22 +122,18 @@ export function ContextMenu({
     setSubStyle({ flip, shiftY: overflow > 0 ? -overflow : 0 });
   }, [openSub]);
 
+  useEscapeKey(true, () => onClose('escape'));
+
   useEffect(() => {
     const close = (event: Event) => {
-      if (event instanceof KeyboardEvent) {
-        if (event.key === 'Escape') onClose('escape');
-        return;
-      }
       if (ref.current && event.target instanceof Node && ref.current.contains(event.target)) return;
       onClose('pointer');
     };
     window.addEventListener('pointerdown', close, true);
-    window.addEventListener('keydown', close, true);
     const blur = () => onClose('blur');
     window.addEventListener('blur', blur);
     return () => {
       window.removeEventListener('pointerdown', close, true);
-      window.removeEventListener('keydown', close, true);
       window.removeEventListener('blur', blur);
     };
   }, [onClose]);
@@ -152,10 +150,9 @@ export function ContextMenu({
         const sub = subEnabled(openSub);
         if (openSub !== null && sub.length > 0 && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
           event.preventDefault();
-          if (sub.length === 0) return;
           const current = sub.indexOf(subActive);
           const step = event.key === 'ArrowDown' ? 1 : -1;
-          focusSub(sub[(current + step + sub.length) % sub.length]);
+          focusSub(sub[(current + step + sub.length) % sub.length]!);
           return;
         }
         if (openSub !== null && event.key === 'ArrowLeft') {

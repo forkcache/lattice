@@ -1,14 +1,18 @@
 import type * as vscode from 'vscode';
 import {
+  DB_KINDS,
   GROUP_COLORS,
+  isDbKind,
   type ConnectionGroup,
   type ConnectionGroupIcon,
   type ConnectionProfile,
   type ConnectionScope,
   type ConnectionSummary,
+  type DbSession,
   type SaveConnectionParams,
   type SaveGroupParams,
   type SavedQuery,
+  type SavedTab,
   type SaveQueryParams,
 } from '@lattice/protocol';
 
@@ -16,9 +20,14 @@ const PROFILES_KEY = 'lattice.db.connections';
 const SECRET_PREFIX = 'lattice.db.password.';
 const SAVED_KEY = 'lattice.db.savedQueries';
 const GROUPS_KEY = 'lattice.db.groups';
+const SESSION_KEY = 'lattice.db.session';
 
 /** Every profile memento; a profile lives in exactly one of them. */
 const SCOPES: ConnectionScope[] = ['workspace', 'global'];
+
+interface StoredSession extends DbSession {
+  savedAt?: number;
+}
 
 export class ConnectionStore {
   private workspaceAvailable = false;
@@ -253,6 +262,10 @@ export class ConnectionStore {
     if (this.lastConnectionId === id) await this.setLastConnectionId(undefined);
   }
 
+  async forgetPassword(id: string): Promise<void> {
+    await this.context.secrets.delete(SECRET_PREFIX + id);
+  }
+
   async password(id: string): Promise<string | undefined> {
     return this.context.secrets.get(SECRET_PREFIX + id);
   }
@@ -271,6 +284,60 @@ export class ConnectionStore {
 
   async setHistory<T>(entries: T[]): Promise<void> {
     await this.context.globalState.update('lattice.db.history', entries);
+  }
+
+  /** Windows without a folder cannot be told apart later, so each one keeps an entry of its own. */
+  private readonly windowKey = `${SESSION_KEY}.${crypto.randomUUID()}`;
+  /** Entries of other windows that are part of the session here, and when they were written. */
+  private readonly merged = new Map<string, number | undefined>();
+
+  /** The open tabs with their unsaved work, per folder. */
+  session(): DbSession | undefined {
+    if (this.workspaceAvailable) return this.context.workspaceState.get<DbSession>(SESSION_KEY);
+    const { globalState } = this.context;
+    const own = globalState.get<StoredSession>(this.windowKey);
+    if (own) return own;
+    const entries = globalState
+      .keys()
+      .filter((key) => key === SESSION_KEY || key.startsWith(`${SESSION_KEY}.`))
+      .flatMap((key) => {
+        const stored = globalState.get<StoredSession>(key);
+        return stored ? [{ key, stored }] : [];
+      })
+      .sort((a, b) => (b.stored.savedAt ?? 0) - (a.stored.savedAt ?? 0));
+    const [latest, ...others] = entries.map(({ stored }) => stored);
+    if (!latest) return undefined;
+    for (const { key, stored } of entries) this.merged.set(key, stored.savedAt);
+    // Two windows may have gone on from the same tab, so the content decides and not only the id.
+    const known = new Set<string>();
+    const addNew = (tab: SavedTab): SavedTab[] => {
+      const content = JSON.stringify({ ...tab, id: '', title: '', target: '' });
+      if (known.has(content)) return [];
+      known.add(content);
+      const isTaken = known.has(tab.id);
+      known.add(tab.id);
+      return [isTaken ? { ...tab, id: crypto.randomUUID() } : tab];
+    };
+    for (const tab of [...latest.tabs, ...latest.closed]) addNew(tab);
+    const tabs = others.flatMap((other) => other.tabs).flatMap(addNew);
+    const closed = others.flatMap((other) => other.closed).flatMap(addNew);
+    const consoles = [...tabs, ...closed].filter((tab) => tab.kind === 'console' && tab.sql.trim());
+    return {
+      ...latest,
+      tabs: [...latest.tabs, ...tabs.filter(hasChanges)],
+      closed: [...latest.closed, ...consoles],
+    };
+  }
+
+  async setSession(session: DbSession): Promise<void> {
+    if (this.workspaceAvailable) return void (await this.context.workspaceState.update(SESSION_KEY, session));
+    const { globalState } = this.context;
+    await globalState.update(this.windowKey, { ...session, savedAt: Date.now() } satisfies StoredSession);
+    for (const [key, savedAt] of this.merged) {
+      this.merged.delete(key);
+      // Its window is still open when it was written since.
+      if (globalState.get<StoredSession>(key)?.savedAt === savedAt) await globalState.update(key, undefined);
+    }
   }
 
   savedQueries(): SavedQuery[] {
@@ -304,6 +371,14 @@ export class ConnectionStore {
   }
 }
 
+function hasChanges(tab: SavedTab): boolean {
+  if (tab.kind === 'redis') return !!tab.draft || Object.keys(tab.fields).length > 0;
+  if (tab.kind !== 'table') return false;
+  return (
+    tab.inserts.length > 0 || [tab.edits, tab.deletes].some((changes) => Object.keys(changes).length > 0)
+  );
+}
+
 /** True when `candidate` sits anywhere below `ancestor`. */
 function isDescendant(groups: ConnectionGroup[], candidate: string, ancestor: string): boolean {
   let current = groups.find((group) => group.id === candidate);
@@ -318,27 +393,36 @@ function isDescendant(groups: ConnectionGroup[], candidate: string, ancestor: st
 }
 
 function validateProfile(profile: ConnectionProfile): ConnectionProfile {
-  if (profile.kind !== 'postgres' && profile.kind !== 'redis') throw new Error('Unsupported database kind.');
-  const name = profile.name.trim();
-  const host = profile.host.trim();
-  if (!name) throw new Error('Connection name is required.');
-  if (!host) throw new Error('Host is required.');
-  const port = Number(profile.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535)
-    throw new Error('Port must be between 1 and 65535.');
+  if (!isDbKind(profile.kind)) throw new Error('Unsupported database kind.');
+  const text = (value?: string): string | undefined => value?.trim() || undefined;
+  const { label, port: defaultPort } = DB_KINDS[profile.kind];
+  const name = text(profile.name);
+  const host = text(profile.host) ?? '';
+  const file = text(profile.file);
+  const port = defaultPort === undefined ? 0 : Number(profile.port);
+  if (!name) throw new Error('Enter a name.');
+  if (defaultPort === undefined) {
+    if (!file) throw new Error(`Choose the ${label} file.`);
+  } else {
+    if (!host) throw new Error('Enter a host.');
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error('Enter a port between 1 and 65535.');
+    }
+  }
+  if (profile.kind === 'postgres' && !text(profile.user)) throw new Error('Enter a user.');
+  const timeout = profile.connectTimeoutMs;
   return {
     ...profile,
     name,
     host,
     port,
-    database: profile.database?.trim() || undefined,
-    user: profile.user?.trim() || undefined,
-    group: profile.group?.trim() || undefined,
+    file,
+    database: text(profile.database),
+    user: text(profile.user),
+    sslCaPath: text(profile.sslCaPath),
+    group: text(profile.group),
     ssl: profile.ssl ?? 'disable',
-    connectTimeoutMs:
-      Number.isFinite(profile.connectTimeoutMs) && (profile.connectTimeoutMs ?? 0) > 0
-        ? profile.connectTimeoutMs
-        : undefined,
+    connectTimeoutMs: timeout && Number.isFinite(timeout) && timeout > 0 ? timeout : undefined,
     redisDatabase: profile.kind === 'redis' ? Math.max(0, Number(profile.redisDatabase ?? 0)) : undefined,
   };
 }

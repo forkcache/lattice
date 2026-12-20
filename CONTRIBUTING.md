@@ -2,11 +2,11 @@
 
 ## Setup
 
-Requires Node.js 22.12 or newer.
+Requires Node.js 22.15 or newer.
 
 ```bash
 npm ci                    # also enables the commit hook
-npm run verify            # typecheck and unit tests
+npm run verify            # typecheck, lint and unit tests
 npm run format            # format files
 npm run package           # build both VSIX files into dist/
 npm run smoke:host        # load the bundled extensions
@@ -17,11 +17,11 @@ npm run test:integration  # needs Docker
 ## Pull requests
 
 1. Branch from `main`, for example `feat/git-commit-search`.
-2. Add tests for changes to shared logic.
+2. Add tests where a bug could lose data, hit the wrong target or break a release.
 3. Run `npm run format:check` and `npm run verify`. For hosts, webviews or build tooling, also run `npm run package` and `npm run smoke:host`.
-4. Open a pull request. `pr-title`, `verify` and `integration` must pass on an up-to-date branch. Only squash merge is enabled.
+4. Open a pull request. `pr-title`, `verify` (Linux), `windows` and `macos` must pass on an up-to-date branch. Only squash merge is enabled.
 
-The title becomes the commit on `main`, decides the release and, for `feat`, `fix`, `perf` and `revert`, appears in the changelog. Use those types only for changes users notice, and write the title for them. It follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): imperative summary`, at most 100 characters, no trailing period.
+The title becomes the commit on `main`, decides the release and, for `feat`, `fix`, `perf` and `revert`, appears in the changelog. Use those types only for changes users notice, and write the title for them. Entries under `## [Unreleased]` replace it. It follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): imperative summary`, at most 100 characters, no trailing period.
 
 | Type                                                        | Release | Changelog |
 | ----------------------------------------------------------- | ------- | --------- |

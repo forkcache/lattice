@@ -2,7 +2,6 @@ import * as vscode from 'vscode';
 import { ConnectionStore } from './connectionStore';
 import { DbManager } from './dbManager';
 import { DbPanel, readConfig } from './dbPanel';
-import { importConnections } from './importer';
 
 let manager: DbManager | undefined;
 
@@ -38,6 +37,12 @@ export function activate(context: vscode.ExtensionContext): void {
       manager?.setConnectTimeout(config.connectTimeoutMs);
       DbPanel.current?.postConfig();
     }),
+    vscode.window.registerWebviewPanelSerializer(DbPanel.viewType, {
+      deserializeWebviewPanel: async (panel) => {
+        if (DbPanel.current) panel.dispose();
+        else DbPanel.attach(panel, context, store, manager!);
+      },
+    }),
     vscode.commands.registerCommand('lattice.db.open', () => open()),
     vscode.commands.registerCommand('lattice.db.newConnection', () => {
       open().postEvent('db/newConnection');
@@ -72,16 +77,9 @@ export function activate(context: vscode.ExtensionContext): void {
         `Lattice Database: removed ${profiles.length} connection${profiles.length === 1 ? '' : 's'}.`,
       );
     }),
-    vscode.commands.registerCommand('lattice.db.importConnections', () =>
-      importConnections(store, () => {
-        const panel = DbPanel.current;
-        if (!panel) return;
-        // The import created the groups the profiles name, so the window can
-        // take both lists in one go.
-        panel.postEvent('db/refresh');
-        panel.postGroups();
-      }),
-    ),
+    vscode.commands.registerCommand('lattice.db.importConnections', () => {
+      open().postEvent('db/import');
+    }),
     vscode.workspace.onDidChangeWorkspaceFolders(syncWorkspace),
     {
       dispose: () => {

@@ -1,6 +1,6 @@
-import { useState } from 'react';
 import type { GitReflogEntry } from '@lattice/protocol';
-import { ContextMenu, EmptyState, Icon, useDelayedFlag, type MenuEntry } from '@lattice/ui/core';
+import { EmptyState, Icon, useDelayedFlag, type MenuEntry } from '@lattice/ui/core';
+import { useMenu, useRowList } from './rowList';
 import { useGit } from './store';
 import { absoluteTime, displayTime, shortSha } from './format';
 
@@ -13,7 +13,9 @@ export function ReflogView() {
   const entries = useGit((state) => state.reflog);
   const loading = useGit((state) => state.reflogLoading);
   const showSpinner = useDelayedFlag(loading);
-  const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
+  const { menu, openMenu } = useMenu();
+
+  const list = useRowList();
 
   const showInLog = (entry: GitReflogEntry) => {
     useGit.getState().activateTab('log');
@@ -75,21 +77,23 @@ export function ReflogView() {
             <span className="col-sha">SHA</span>
             <span className="col-time">When</span>
           </div>
-          <div className="git-reflog-scroll">
+          <div className="git-reflog-scroll" {...list}>
             {entries.map((entry) => (
               <div
                 key={`${entry.selector}:${entry.sha}`}
+                data-row={entry.selector}
+                tabIndex={entry === entries[0] ? 0 : -1}
                 className="git-reflog-row"
                 onDoubleClick={() => showInLog(entry)}
                 onContextMenu={(event) => {
-                  event.preventDefault();
-                  setMenu({ x: event.clientX, y: event.clientY, entries: rowEntries(entry) });
+                  openMenu(event, rowEntries(entry));
                 }}
                 title={entry.subject}
               >
                 <span className="col-selector mono">{entry.selector}</span>
                 <span className={`col-action git-reflog-action ${actionTone(entry.action)}`}>
-                  {entry.action}
+                  {/* `merge feat/x` and `commit (initial)` would not fit. */}
+                  {entry.action.split(' ')[0]}
                 </span>
                 <span className="col-subject">{subjectOf(entry)}</span>
                 <span className="col-sha mono">{shortSha(entry.sha)}</span>
@@ -99,6 +103,7 @@ export function ReflogView() {
                 <span className="col-actions">
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="lat-iconbtn"
                     title="Create a branch here"
                     onClick={(event) => {
@@ -110,11 +115,12 @@ export function ReflogView() {
                   </button>
                   <button
                     type="button"
+                    tabIndex={-1}
                     className="lat-iconbtn"
                     title="More actions"
                     onClick={(event) => {
                       event.stopPropagation();
-                      setMenu({ x: event.clientX, y: event.clientY, entries: rowEntries(entry) });
+                      openMenu(event, rowEntries(entry));
                     }}
                   >
                     <Icon name="more" size={13} />
@@ -129,12 +135,12 @@ export function ReflogView() {
           <EmptyState
             icon="history"
             title="No reflog entries"
-            hint="The reflog fills up as you commit, checkout and reset."
+            hint="Commits, checkouts and resets appear here."
           />
         )
       )}
 
-      {menu && <ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onClose={() => setMenu(null)} />}
+      {menu}
     </div>
   );
 }

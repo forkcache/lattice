@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { plural } from '@lattice/protocol';
 import type { GitFileHistoryEntry } from '@lattice/protocol';
-import { ContextMenu, EmptyState, Icon, IconButton, Loading, type MenuEntry } from '@lattice/ui/core';
+import { EmptyState, Icon, IconButton, Loading, type MenuEntry } from '@lattice/ui/core';
+import { useMenu, useRowList } from './rowList';
 import { useGit } from './store';
 import { absoluteTime, displayTime, fileName, shortSha } from './format';
 
@@ -13,7 +14,8 @@ export function HistoryView() {
   const activeTab = useGit((state) => state.activeTab);
   const tab = tabs.find((item) => item.id === activeTab);
   const path = tab?.kind === 'history' ? tab.path : '';
-  const [menu, setMenu] = useState<{ x: number; y: number; entry: GitFileHistoryEntry } | null>(null);
+  const { menu, openMenu } = useMenu();
+  const list = useRowList();
 
   if (!history) {
     return (
@@ -71,7 +73,7 @@ export function HistoryView() {
       <div className="git-diff-head">
         <Icon name="history" size={13} />
         <span className="git-diff-path">{fileName(path)}</span>
-        <span className="git-diff-scope">{history.length} commits</span>
+        <span className="git-diff-scope">{plural(history.length, 'commit')}</span>
         <span className="grow" />
         {path && (
           <>
@@ -88,15 +90,16 @@ export function HistoryView() {
           </>
         )}
       </div>
-      <div className="git-history-list">
+      <div className="git-history-list" {...list}>
         {history.map((entry) => (
           <div
             key={entry.sha}
+            data-row={entry.sha}
+            tabIndex={entry === history[0] ? 0 : -1}
             className="git-history-row"
             onClick={() => void useGit.getState().handleOpenView({ kind: 'commit', sha: entry.sha })}
             onContextMenu={(event) => {
-              event.preventDefault();
-              setMenu({ x: event.clientX, y: event.clientY, entry });
+              openMenu(event, rowEntries(entry));
             }}
           >
             <span className="sha">{shortSha(entry.sha)}</span>
@@ -108,9 +111,7 @@ export function HistoryView() {
           </div>
         ))}
       </div>
-      {menu && (
-        <ContextMenu x={menu.x} y={menu.y} entries={rowEntries(menu.entry)} onClose={() => setMenu(null)} />
-      )}
+      {menu}
     </div>
   );
 }

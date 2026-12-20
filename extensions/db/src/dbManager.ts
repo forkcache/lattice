@@ -5,6 +5,7 @@ import type {
   DbActivityParams,
   DbActivityResult,
   DbCatalog,
+  DbKind,
   DbSearchParams,
   DbSearchResult,
   DdlResult,
@@ -18,7 +19,6 @@ import type {
   RedisCommandParams,
   RedisCommandResult,
   RedisDatabaseInfo,
-  RedisDuplicateParams,
   RedisEditParams,
   RedisKeyParams,
   RedisRenameParams,
@@ -27,22 +27,36 @@ import type {
   RedisScanResult,
   RedisSearchAllParams,
   RedisSearchAllResult,
-  RedisSelectParams,
   RedisTtlParams,
   RedisValue,
   TableDataParams,
   TableDataResult,
   TestConnectionResult,
+  TransactionResult,
   ValueLookupParams,
 } from '@lattice/protocol';
+import { connectionTarget, DB_KINDS, redactPasswords } from '@lattice/protocol';
 import { ConnectionStore } from './connectionStore';
-import { PgService } from './pgService';
-import { RedisService } from './redisService';
+import type { RedisService } from './redisService';
+import type { ConsoleService, DbService, SqlService } from './services';
 
-type Service = PgService | RedisService;
+// A driver loads with the first connection that needs it, so opening an editor window stays cheap.
+const DRIVERS: Record<DbKind, (profile: ConnectionProfile, password?: string) => Promise<DbService>> = {
+  postgres: async (profile, password) => new (await import('./pgService')).PgService(profile, password),
+  sqlite: async (profile) => new (await import('./sqliteService')).SqliteService(profile),
+  redis: async (profile, password) => new (await import('./redisService')).RedisService(profile, password),
+};
+
+/** A database error with the detail and hint the server sent along. */
+function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const { detail, hint } = error as Error & { detail?: string; hint?: string };
+  return [error.message, detail, hint && `Hint: ${hint}`].filter(Boolean).join('\n');
+}
 
 export class DbManager {
-  private readonly services = new Map<string, Service>();
+  private readonly services = new Map<string, DbService>();
+  private readonly connecting = new Map<string, Promise<DbService>>();
   private readonly versions = new Map<string, string>();
   private connectTimeoutMs = 10_000;
 
@@ -62,32 +76,45 @@ export class DbManager {
   async connect(id: string): Promise<ConnectionState> {
     const existing = this.services.get(id);
     if (existing) return this.state(existing);
+    // A second click while the first is still connecting must not open a second pool.
+    const running = this.connecting.get(id);
+    if (running) return this.state(await running);
+    const pending = this.open(id, () => this.connecting.get(id) === pending);
+    this.connecting.set(id, pending);
+    try {
+      return this.state(await pending);
+    } finally {
+      if (this.connecting.get(id) === pending) this.connecting.delete(id);
+    }
+  }
+
+  /** `isWanted` turns false when the connection is changed or closed in the meantime. */
+  private async open(id: string, isWanted: () => boolean): Promise<DbService> {
     const profile = this.store.get(id);
     if (!profile) throw new Error('Connection profile not found.');
-    const password = await this.store.password(id);
-    // The window setting is authoritative for every profile.
-    const target = this.connectTarget(profile);
-    if (profile.kind === 'postgres') {
-      if (!profile.user) throw new Error('A PostgreSQL user is required.');
-      const service = new PgService(target, password);
+    const service = await this.createService(profile, await this.store.password(id));
+    let version: string;
+    try {
       await service.connect();
-      const version = await service.pool.query('select version() as version');
-      this.versions.set(id, String(version.rows[0]?.version ?? ''));
-      this.services.set(id, service);
-    } else {
-      const service = new RedisService(target, password);
-      await service.connect();
-      const info = await service.command(['INFO', 'server']);
-      const text = typeof info.value === 'string' ? info.value : '';
-      const version = /redis_version:([^\r\n]+)/.exec(text)?.[1];
-      this.versions.set(id, version ? `Redis ${version}` : 'Redis');
-      this.services.set(id, service);
+      version = await service.version();
+      if (!isWanted()) throw new Error('The connection was changed or closed while it was opening.');
+    } catch (error) {
+      await service.dispose();
+      throw error;
     }
+    this.versions.set(id, version);
+    this.services.set(id, service);
     await this.store.setLastConnectionId(id);
-    return this.state(this.services.get(id)!);
+    return service;
+  }
+
+  private createService(profile: ConnectionProfile, password?: string): Promise<DbService> {
+    // The window setting is authoritative for every profile.
+    return DRIVERS[profile.kind]({ ...profile, connectTimeoutMs: this.connectTimeoutMs }, password);
   }
 
   async disconnect(id: string): Promise<void> {
+    this.connecting.delete(id);
     const service = this.services.get(id);
     if (!service) return;
     this.services.delete(id);
@@ -95,13 +122,8 @@ export class DbManager {
     await service.dispose();
   }
 
-  state(service: Service): ConnectionState {
-    return {
-      id: service.profile.id,
-      connected: true,
-      serverVersion: this.versions.get(service.profile.id),
-      currentDatabase: service instanceof PgService ? service.profile.database : `db${service.database}`,
-    };
+  state({ profile }: DbService): ConnectionState {
+    return { id: profile.id, connected: true, serverVersion: this.versions.get(profile.id) };
   }
 
   connectionState(id: string): ConnectionState {
@@ -109,105 +131,150 @@ export class DbManager {
     return service ? this.state(service) : { id, connected: false };
   }
 
-  private connectTarget(profile: ConnectionProfile): ConnectionProfile {
-    return { ...profile, connectTimeoutMs: this.connectTimeoutMs };
+  target(id: string): string {
+    return connectionTarget(this.activeService(id).profile);
   }
 
-  private activeService(id: string): Service {
+  private activeService(id: string): DbService {
     const service = this.services.get(id);
     if (!service) throw new Error('Connect to this data source first.');
     return service;
   }
 
-  redis(id: string): RedisService {
+  private redis(id: string): RedisService {
     const service = this.activeService(id);
-    if (!(service instanceof RedisService)) throw new Error('This is not a Redis connection.');
-    return service;
+    if (DB_KINDS[service.profile.kind].family !== 'keys') throw new Error('This connection has no keys.');
+    return service as RedisService;
   }
 
-  pg(id: string): PgService {
+  sql(id: string): SqlService {
     const service = this.activeService(id);
-    if (!(service instanceof PgService)) throw new Error('This is not a PostgreSQL connection.');
-    return service;
+    if (DB_KINDS[service.profile.kind].family !== 'sql') throw new Error('This connection has no tables.');
+    return service as SqlService;
+  }
+
+  private console(id: string): ConsoleService {
+    const service = this.activeService(id);
+    if (!DB_KINDS[service.profile.kind].dialect) throw new Error('This connection has no query console.');
+    return service as ConsoleService;
+  }
+
+  /** The connected services that run consoles. */
+  private consoles(): ConsoleService[] {
+    return [...this.services.values()].filter(
+      (service): service is ConsoleService => !!DB_KINDS[service.profile.kind].dialect,
+    );
   }
 
   async catalog(id: string): Promise<DbCatalog> {
-    return this.pg(id).catalog();
+    return this.sql(id).catalog();
   }
 
   async execute(params: ExecuteParams): Promise<QueryResponse> {
     const started = Date.now();
     try {
-      const result = await this.pg(params.connectionId).execute(params);
+      const result = await this.console(params.connectionId).execute(params);
       await this.recordHistory({
         id: crypto.randomUUID(),
         connectionId: params.connectionId,
-        sql: params.sql,
+        sql: redactPasswords(params.sql),
         startedAt: started,
         durationMs: result.durationMs,
         rowCount: result.results.reduce((sum, item) => sum + item.rowCount, 0),
       });
       return result;
     } catch (error) {
+      const message = describeError(error);
+      const durationMs = Date.now() - started;
       await this.recordHistory({
         id: crypto.randomUUID(),
         connectionId: params.connectionId,
-        sql: params.sql,
+        sql: redactPasswords(params.sql),
         startedAt: started,
-        durationMs: Date.now() - started,
+        durationMs,
         rowCount: 0,
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
       });
-      throw error;
+      return {
+        results: (error as { results?: QueryResult[] }).results ?? [],
+        durationMs,
+        error: message,
+        transactionOpen: this.transactionOpen(params.connectionId, params.sessionId),
+      };
     }
   }
 
   async fetchMore(params: FetchMoreParams): Promise<QueryResult> {
-    return this.pg(params.connectionId).fetchMore(params);
+    return this.console(params.connectionId).fetchMore(params);
   }
 
   async closeResult(params: { connectionId: string; resultId: string }): Promise<void> {
-    this.pg(params.connectionId).closeResult(params.resultId);
+    await this.console(params.connectionId).closeResult(params.resultId);
+  }
+
+  async closeSession(params: { connectionId: string; sessionId: string }): Promise<void> {
+    const service = this.consoles().find(({ profile }) => profile.id === params.connectionId);
+    await service?.closeSession(params.sessionId);
+  }
+
+  /** Ends every console, for example when the tool window closes. Returns how many transactions that ended. */
+  async closeSessions(): Promise<number> {
+    const counts = await Promise.all(this.consoles().map((service) => service.closeSessions()));
+    return counts.reduce((sum, count) => sum + count, 0);
   }
 
   async cancel(params: { connectionId: string; sessionId: string }): Promise<boolean> {
-    return this.pg(params.connectionId).cancel(params.sessionId);
+    return this.console(params.connectionId).cancel(params.sessionId);
   }
 
-  async commit(params: CommitTransactionParams): Promise<void> {
-    return this.pg(params.connectionId).commit(params.sessionId);
+  async endTransaction(
+    { connectionId, sessionId }: CommitTransactionParams,
+    command: 'commit' | 'rollback',
+  ): Promise<TransactionResult> {
+    let error: string | undefined;
+    try {
+      await this.console(connectionId)[command](sessionId);
+    } catch (cause) {
+      error = describeError(cause);
+    }
+    return { transactionOpen: this.transactionOpen(connectionId, sessionId), error };
   }
 
-  async rollback(params: CommitTransactionParams): Promise<void> {
-    return this.pg(params.connectionId).rollback(params.sessionId);
+  private transactionOpen(connectionId: string, sessionId: string): boolean {
+    const service = this.consoles().find(({ profile }) => profile.id === connectionId);
+    return !!service?.transactionOpen(sessionId);
   }
 
   async search(id: string, params: DbSearchParams): Promise<DbSearchResult> {
-    return this.pg(id).search(params);
+    return this.sql(id).search(params);
   }
 
   async activity(id: string, params: DbActivityParams): Promise<DbActivityResult> {
-    return this.pg(id).activity(params);
+    const service = this.sql(id);
+    if (!service.activity) throw new Error('This database has no sessions to show.');
+    return service.activity(params);
   }
 
   async cancelSession(id: string, pid: number, terminate: boolean) {
-    return this.pg(id).cancelSession(pid, terminate);
+    const service = this.sql(id);
+    if (!service.cancelSession) throw new Error('This database has no sessions to stop.');
+    return service.cancelSession(pid, terminate);
   }
 
   async tableData(params: TableDataParams): Promise<TableDataResult> {
-    return this.pg(params.connectionId).tableData(params);
+    return this.sql(params.connectionId).tableData(params);
   }
 
   async submitEdits(params: EditRequest): Promise<EditResult> {
-    return this.pg(params.connectionId).submitEdits(params);
+    return this.sql(params.connectionId).submitEdits(params);
   }
 
   async previewEdits(params: EditRequest) {
-    return this.pg(params.connectionId).previewEdits(params);
+    return this.sql(params.connectionId).previewEdits(params);
   }
 
   async ddl(params: { connectionId: string; schema: string; table: string }): Promise<DdlResult> {
-    return this.pg(params.connectionId).ddl(params.schema, params.table);
+    return this.sql(params.connectionId).ddl(params.schema, params.table);
   }
 
   async history(connectionId?: string): Promise<QueryHistoryEntry[]> {
@@ -221,39 +288,13 @@ export class DbManager {
 
   async testConnection(profile: ConnectionProfile, password?: string): Promise<TestConnectionResult> {
     const started = Date.now();
-    const actualPassword = password ?? (await this.store.password(profile.id));
-    const target = this.connectTarget(profile);
-    if (profile.kind === 'postgres') {
-      const service = new PgService(target, actualPassword);
-      try {
-        await service.connect();
-        const version = await service.pool.query('select version() as version');
-        return {
-          ok: true,
-          message: 'Connection successful.',
-          latencyMs: Date.now() - started,
-          serverVersion: String(version.rows[0]?.version ?? ''),
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          message: error instanceof Error ? error.message : String(error),
-          latencyMs: Date.now() - started,
-        };
-      } finally {
-        await service.dispose();
-      }
-    }
-    const service = new RedisService(target, actualPassword);
+    const service = await this.createService(profile, password ?? (await this.store.password(profile.id)));
     try {
       await service.connect();
-      return { ok: true, message: 'Connection successful.', latencyMs: Date.now() - started };
+      const serverVersion = await service.version();
+      return { ok: true, message: 'Connection works.', latencyMs: Date.now() - started, serverVersion };
     } catch (error) {
-      return {
-        ok: false,
-        message: error instanceof Error ? error.message : String(error),
-        latencyMs: Date.now() - started,
-      };
+      return { ok: false, message: describeError(error), latencyMs: Date.now() - started };
     } finally {
       await service.dispose();
     }
@@ -267,50 +308,45 @@ export class DbManager {
     return this.redis(params.connectionId).searchAllKeys(params.match, params.limit);
   }
 
-  async redisSelect(params: RedisSelectParams): Promise<RedisDatabaseInfo[]> {
-    return this.redis(params.connectionId).selectDatabase(params.db);
-  }
-
   async redisDatabases(id: string): Promise<RedisDatabaseInfo[]> {
     return this.redis(id).databases();
   }
 
-  async redisValue(params: { connectionId: string; key: string }): Promise<RedisValue> {
-    return this.redis(params.connectionId).value(params.key);
+  async redisValue(params: RedisKeyParams): Promise<RedisValue> {
+    return this.redis(params.connectionId).value(params.db, params.key);
   }
 
   async redisCommand(params: RedisCommandParams): Promise<RedisCommandResult> {
-    return this.redis(params.connectionId).command(params.argv);
+    return this.redis(params.connectionId).command(params.argv, params.db);
   }
 
   async redisSetTtl(params: RedisTtlParams): Promise<void> {
-    return this.redis(params.connectionId).setTtl(params.key, params.ttl);
+    return this.redis(params.connectionId).setTtl(params.db, params.key, params.ttl);
   }
 
   async redisDelete(params: RedisKeyParams): Promise<void> {
-    return this.redis(params.connectionId).delete(params.key);
+    return this.redis(params.connectionId).delete(params.db, params.key);
   }
 
   async redisRename(params: RedisRenameParams): Promise<void> {
-    return this.redis(params.connectionId).rename(params.key, params.newKey);
+    return this.redis(params.connectionId).rename(params.db, params.key, params.newKey);
   }
 
   async redisSave(params: RedisSaveParams): Promise<void> {
-    return this.redis(params.connectionId).saveValue(params.key, params.data, params.ttl);
+    const { db, key, value, expected, ttl } = params;
+    return this.redis(params.connectionId).saveString(db, key, value, expected, ttl);
   }
 
-  async redisDuplicate(params: RedisDuplicateParams): Promise<string> {
-    return this.redis(params.connectionId).duplicate(params.key);
-  }
-
-  async lookupValues(params: ValueLookupParams): Promise<string[]> {
-    const service = this.services.get(params.connectionId);
-    if (!(service instanceof PgService)) return [];
-    return service.values(params);
+  async redisDuplicate(params: RedisKeyParams): Promise<string> {
+    return this.redis(params.connectionId).duplicate(params.db, params.key);
   }
 
   async redisEdit(params: RedisEditParams): Promise<void> {
-    return this.redis(params.connectionId).edit(params.edit);
+    return this.redis(params.connectionId).edit(params.db, params.edit);
+  }
+
+  async lookupValues(params: ValueLookupParams): Promise<string[]> {
+    return this.sql(params.connectionId).values(params);
   }
 
   async disposeAll(): Promise<void> {
@@ -318,9 +354,16 @@ export class DbManager {
     this.services.clear();
   }
 
-  private async recordHistory(entry: QueryHistoryEntry): Promise<void> {
-    const entries = await this.store.getHistory<QueryHistoryEntry>();
-    const next = [entry, ...entries].slice(0, this.historyLimit);
-    await this.store.setHistory(next);
+  private historyWrite: Promise<void> = Promise.resolve();
+
+  /** One write at a time: two consoles finishing together would drop an entry. */
+  private recordHistory(entry: QueryHistoryEntry): Promise<void> {
+    this.historyWrite = this.historyWrite
+      .then(async () => {
+        const entries = await this.store.getHistory<QueryHistoryEntry>();
+        await this.store.setHistory([entry, ...entries].slice(0, this.historyLimit));
+      })
+      .catch(() => undefined);
+    return this.historyWrite;
   }
 }

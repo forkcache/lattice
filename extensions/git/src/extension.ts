@@ -3,8 +3,8 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { formatAutoFetchInterval, type GitOpenViewPayload, type GitRepoState } from '@lattice/protocol';
 import { AutoFetcher } from './autoFetch';
-import { GitPanel, readAutoFetchConfig } from './gitPanel';
-import { GitService } from './gitService';
+import { GitPanel, readAutoFetchConfig, type GitPanelHooks } from './gitPanel';
+import { GitService, setGitPath } from './gitService';
 
 class GitExtension {
   private service: GitService | null = null;
@@ -42,6 +42,12 @@ class GitExtension {
     return this.service ? vscode.Uri.file(this.service.root) : undefined;
   }
 
+  /** The editor's own setting for a Git that is not on the PATH. A workspace cannot set it. */
+  private readGitPath(): void {
+    const value = vscode.workspace.getConfiguration('git').inspect<string | string[]>('path')?.globalValue;
+    setGitPath(typeof value === 'string' ? [value] : (value ?? []));
+  }
+
   private config(): vscode.WorkspaceConfiguration {
     return vscode.workspace.getConfiguration('lattice.git', this.configScope());
   }
@@ -51,6 +57,7 @@ class GitExtension {
   }
 
   async start(): Promise<void> {
+    this.readGitPath();
     // Paint the launcher immediately and discover the repository after the
     // window has settled, so opening the editor never waits on git.
     this.statusBar.text = '$(git-branch) Lattice Git';
@@ -64,6 +71,7 @@ class GitExtension {
       vscode.workspace.onDidChangeWorkspaceFolders(() => void this.reset()),
       vscode.window.onDidChangeActiveColorTheme(() => void GitPanel.current?.refreshTheme()),
       vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('git.path')) this.readGitPath();
         if (event.affectsConfiguration('lattice.git')) {
           void this.refresh();
           GitPanel.current?.postConfig();
@@ -104,10 +112,29 @@ class GitExtension {
       );
       return;
     }
-    GitPanel.show(this.context, service, () => void this.refreshStatus(), view, {
-      autoFetchStatus: () => this.autoFetch.status(),
-      onRemoteActivity: () => this.autoFetch.noteFetch(),
-    }).reveal();
+    GitPanel.show(this.context, service, () => void this.refreshStatus(), view, this.panelHooks).reveal();
+  }
+
+  private readonly panelHooks: GitPanelHooks = {
+    autoFetchStatus: () => this.autoFetch.status(),
+    onRemoteActivity: () => this.autoFetch.noteFetch(),
+  };
+
+  /** The editor brings the window back after a restart. */
+  async restorePanel(panel: vscode.WebviewPanel): Promise<void> {
+    const service = await this.ensureService();
+    if (!service || GitPanel.current) {
+      panel.dispose();
+      return;
+    }
+    GitPanel.attach(
+      panel,
+      this.context,
+      service,
+      () => void this.refreshStatus(),
+      undefined,
+      this.panelHooks,
+    );
   }
 
   async blameActiveFile(): Promise<void> {
@@ -144,24 +171,26 @@ class GitExtension {
   }
 
   async refresh(): Promise<void> {
-    await this.refreshStatus();
-    if (GitPanel.current) await GitPanel.current.sendState();
+    const state = await this.refreshStatus();
+    if (GitPanel.current) await GitPanel.current.sendState(state);
   }
 
-  private async refreshStatus(state?: GitRepoState): Promise<void> {
+  private async refreshStatus(): Promise<GitRepoState | undefined> {
     try {
       const service = await this.ensureService();
       if (!service) {
         this.statusBar.hide();
-        return;
+        return undefined;
       }
-      const repo = state ?? (await service.getState());
+      const repo = await service.getState();
       this.lastState = repo;
       this.renderStatus(repo);
+      return repo;
     } catch {
       // A locked index or a transient git failure must not blink the item off;
       // keep the last rendered status until a refresh succeeds.
       if (!this.watchingRoot) this.statusBar.hide();
+      return undefined;
     }
   }
 
@@ -234,11 +263,18 @@ class GitExtension {
     watcher.onDidDelete(this.schedule, null, this.disposables);
     this.disposables.push(watcher);
 
+    // HEAD, the index and packed refs sit directly in .git; loose refs are below refs. Watching
+    // all of .git would open a watcher per object on Linux, where recursion is emulated.
+    this.watchGit(path.join(root, '.git'), false);
+    this.watchGit(path.join(root, '.git', 'refs'), true);
+  }
+
+  private watchGit(target: string, recursive: boolean): void {
     try {
-      const gitWatcher = fs.watch(path.join(root, '.git'), { recursive: true }, this.schedule);
+      const watcher = fs.watch(target, { recursive }, this.schedule);
       // Deleting the repository raises an error that would otherwise be uncaught.
-      gitWatcher.on('error', () => gitWatcher.close());
-      this.disposables.push({ dispose: () => gitWatcher.close() });
+      watcher.on('error', () => watcher.close());
+      this.disposables.push({ dispose: () => watcher.close() });
     } catch {
       // .git can be a file (worktrees/submodules); the workspace watcher still catches refs there.
     }
@@ -274,6 +310,9 @@ async function findService(): Promise<GitService | null> {
 export function activate(context: vscode.ExtensionContext): void {
   const git = new GitExtension(context);
   context.subscriptions.push(
+    vscode.window.registerWebviewPanelSerializer(GitPanel.viewType, {
+      deserializeWebviewPanel: (panel) => git.restorePanel(panel),
+    }),
     vscode.commands.registerCommand('lattice.git.open', () => git.openPanel()),
     vscode.commands.registerCommand('lattice.git.refresh', () => git.refresh()),
     vscode.commands.registerCommand('lattice.git.blameFile', () => git.blameActiveFile()),

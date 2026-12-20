@@ -247,6 +247,7 @@ const vscode = {
       return item;
     },
     createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+    registerWebviewPanelSerializer: () => ({ dispose() {} }),
     createWebviewPanel: fakeWebviewPanel,
     onDidChangeActiveColorTheme: () => ({ dispose() {} }),
     activeColorTheme: { kind: 2 },
@@ -512,6 +513,24 @@ async function smokeDb() {
     const connections = await rpc(panel, 9002, 'db/listConnections');
     if (!Array.isArray(connections)) throw new Error('DB connection listing failed.');
     console.log('DB host smoke: connection listing OK');
+
+    for (const kind of ['postgres', 'redis']) {
+      const profile = { id: `smoke-${kind}`, kind, name: kind, host: '127.0.0.1', port: 1, user: 'smoke' };
+      const tested = await rpc(panel, kind === 'redis' ? 9011 : 9010, 'db/testConnection', { profile });
+      if (tested?.ok !== false || !/ECONNREFUSED|connect/i.test(tested.message)) {
+        throw new Error(`The ${kind} driver did not load: ${tested?.message}`);
+      }
+    }
+    console.log('DB host smoke: both drivers load on demand');
+
+    if (Module.isBuiltin('node:sqlite')) {
+      const file = path.join(repo, 'smoke.db');
+      fs.writeFileSync(file, '');
+      const profile = { id: 'smoke-sqlite', kind: 'sqlite', name: 'sqlite', host: '', port: 0, file };
+      const tested = await rpc(panel, 9012, 'db/testConnection', { profile });
+      if (!tested?.ok) throw new Error(`The SQLite process did not start: ${tested?.message}`);
+      console.log('DB host smoke: SQLite process OK');
+    }
 
     const port = Number(process.env.DB_SMOKE_PORT);
     if (port) {

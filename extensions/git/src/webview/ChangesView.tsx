@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import type { GitStatusEntry } from '@lattice/protocol';
 import { GIT_METHODS } from '@lattice/protocol';
 import {
   Button,
   Checkbox,
-  ContextMenu,
   Icon,
   IconButton,
   formatShortcut,
@@ -15,6 +14,7 @@ import {
 import { useGit, entryInScope } from './store';
 import { useMultiSelect, type MultiSelect } from './selection';
 import { DiffView } from './DiffView';
+import { RowCheckbox, useMenu, useRowList } from './rowList';
 import { dirPrefix, fileName, plural, statusLetter } from './format';
 
 interface ChangeItem {
@@ -44,12 +44,13 @@ export function ChangesView() {
   const loading = useGit((state) => state.changesLoading);
   const selectedHunks = useGit((state) => state.changesSelectedHunks);
   const busy = useGit((state) => state.busy);
-  const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[] } | null>(null);
+  const { menu, openMenu } = useMenu();
   const multi = useMultiSelect();
+  const list = useRowList();
 
   const staged = useMemo(() => repo.entries.filter((entry) => entryInScope(entry, 'staged')), [repo.entries]);
   const unstaged = useMemo(
-    () => repo.entries.filter((entry) => entryInScope(entry, 'worktree') || entry.conflicted),
+    () => repo.entries.filter((entry) => entryInScope(entry, 'worktree')),
     [repo.entries],
   );
   const stagedOrder = useMemo(() => staged.map((entry) => rowKey('staged', entry.path)), [staged]);
@@ -93,12 +94,14 @@ export function ChangesView() {
         scope: unstaged.includes(first) ? 'worktree' : 'staged',
       });
     }
+    // oxlint-disable-next-line react/exhaustive-deps -- reacts to new file lists, not to the selection it sets
   }, [repo.entries]);
 
   useEffect(() => {
     if (multi.count === 0) return;
     const keys = new Set([...stagedOrder, ...unstagedOrder]);
     if ([...multi.selected].some((key) => !keys.has(key))) multi.clear();
+    // oxlint-disable-next-line react/exhaustive-deps -- drops stale keys only when the file list changes
   }, [repo.entries]);
 
   const openFileMenu = (event: React.MouseEvent, entry: GitStatusEntry, scope: 'worktree' | 'staged') => {
@@ -106,7 +109,7 @@ export function ChangesView() {
     event.stopPropagation();
     const key = rowKey(scope, entry.path);
     if (multi.count > 0 && multi.isSelected(key)) {
-      setMenu({ x: event.clientX, y: event.clientY, entries: selectedEntriesMenu() });
+      openMenu(event, selectedEntriesMenu());
       return;
     }
     if (multi.count > 0) multi.clear();
@@ -177,7 +180,7 @@ export function ChangesView() {
       },
       { label: 'Copy Path', icon: 'copy', onSelect: () => void useGit.getState().copy(entry.path) },
     ];
-    setMenu({ x: event.clientX, y: event.clientY, entries });
+    openMenu(event, entries);
   };
 
   const selectedEntriesMenu = (): MenuEntry[] => {
@@ -254,8 +257,24 @@ export function ChangesView() {
   const lineSelection = useGit((state) => state.lineSelection);
   const lineCount = Object.values(lineSelection).reduce((sum, indexes) => sum + indexes.length, 0);
   const clearLines = () => useGit.getState().clearLines();
+  // The parts of a conflict cannot be staged one by one.
+  const conflict = selection?.entry.conflicted ? selection.entry.path : null;
   const hunkActions =
-    selection && diff?.hunks.length && lineCount > 0 ? (
+    conflict !== null ? (
+      <>
+        {(['ours', 'theirs'] as const).map((side) => (
+          <Button
+            key={side}
+            icon="check"
+            title={`Take the whole file from ${side === 'ours' ? 'the current branch' : 'the other side'}`}
+            disabled={!!busy}
+            onClick={() => void useGit.getState().resolveConflict(conflict, side)}
+          >
+            Accept {side === 'ours' ? 'Ours' : 'Theirs'}
+          </Button>
+        ))}
+      </>
+    ) : selection && diff?.hunks.length && lineCount > 0 ? (
       <>
         <Button
           variant="primary"
@@ -417,7 +436,7 @@ export function ChangesView() {
           </div>
         )}
         {!listClosed && (
-          <div className="lat-side-body flush">
+          <div className="lat-side-body flush" {...list}>
             <ChangeGroup
               title="Staged"
               count={staged.length}
@@ -494,11 +513,13 @@ export function ChangesView() {
           onToggleAll={(checked) =>
             useGit.getState().setChangesHunks(checked ? (diff?.hunks.map((hunk) => hunk.id) ?? []) : [])
           }
-          interactive
+          interactive={conflict === null}
           selectedLines={lineSelection}
-          onToggleLine={(hunkId, index) => useGit.getState().toggleLine(hunkId, index)}
+          onToggleLine={
+            conflict === null ? (hunkId, index) => useGit.getState().toggleLine(hunkId, index) : undefined
+          }
           actions={hunkActions}
-          scopeLabel={scope === 'staged' ? 'staged' : 'working tree'}
+          scopeLabel={conflict !== null ? 'conflict' : scope === 'staged' ? 'staged' : 'working tree'}
           onCopy={(text) => void useGit.getState().copy(text)}
           onOpenFile={diff ? () => void useGit.getState().openInEditor(diff.path, 'HEAD') : undefined}
           openFileTitle="Open the file in the editor (falls back to the repository version when it is deleted in the working tree)"
@@ -507,7 +528,7 @@ export function ChangesView() {
 
       <CommitPanel />
 
-      {menu && <ContextMenu x={menu.x} y={menu.y} entries={menu.entries} onClose={() => setMenu(null)} />}
+      {menu}
     </div>
   );
 }
@@ -585,6 +606,8 @@ function ChangeGroup({
             return (
               <div
                 key={key}
+                data-row={key}
+                tabIndex={selected || (!selectedEntry && entry === entries[0]) ? 0 : -1}
                 className={`git-change-row ${selected ? 'selected' : ''} ${checked ? 'checked' : ''}`}
                 onMouseDown={(event) => {
                   if (event.shiftKey) event.preventDefault();
@@ -602,9 +625,9 @@ function ChangeGroup({
                   onClick={(event) => event.stopPropagation()}
                   onDoubleClick={(event) => event.stopPropagation()}
                 >
-                  <Checkbox
+                  <RowCheckbox
                     checked={checked}
-                    onChange={(_next, event) => {
+                    onChange={(event) => {
                       if (event.shiftKey) multi.rangeTo(key, ordered);
                       else multi.toggle(key);
                     }}
@@ -621,6 +644,7 @@ function ChangeGroup({
                     <button
                       type="button"
                       className="lat-iconbtn"
+                      tabIndex={-1}
                       title="Stage file"
                       onClick={(event) => {
                         event.stopPropagation();
@@ -633,6 +657,7 @@ function ChangeGroup({
                     <button
                       type="button"
                       className="lat-iconbtn"
+                      tabIndex={-1}
                       title="Unstage file"
                       onClick={(event) => {
                         event.stopPropagation();
@@ -645,6 +670,7 @@ function ChangeGroup({
                   <button
                     type="button"
                     className="lat-iconbtn"
+                    tabIndex={-1}
                     title="Discard changes"
                     onClick={(event) => {
                       event.stopPropagation();
@@ -666,14 +692,14 @@ function ChangeGroup({
 function CommitPanel() {
   const repo = useGit((state) => state.repo)!;
   const recent = useGit((state) => state.log);
-  const [recentMenu, setRecentMenu] = useState<{ x: number; y: number } | null>(null);
+  const { menu, openMenu } = useMenu();
   const message = useGit((state) => state.message);
   const amend = useGit((state) => state.amend);
   const signoff = useGit((state) => state.signoff);
   const author = useGit((state) => state.author);
   const runHooks = useGit((state) => state.runHooks);
   const busy = useGit((state) => state.busy);
-  const stagedCount = repo.entries.filter((entry) => entry.index !== '.').length;
+  const stagedCount = repo.entries.filter((entry) => entryInScope(entry, 'staged')).length;
   const [showAuthor, setShowAuthor] = usePersistentState<boolean>('lattice.git.commitAuthorOpen', false);
   const [showOptions, setShowOptions] = usePersistentState<boolean>('lattice.git.commitOptionsOpen', true);
 
@@ -704,7 +730,16 @@ function CommitPanel() {
             type="button"
             className="lat-iconbtn"
             title="Recent commit messages"
-            onClick={(event) => setRecentMenu({ x: event.clientX, y: event.clientY })}
+            onClick={(event) =>
+              openMenu(
+                event,
+                recentEntries(recent).map((subject) => ({
+                  label: subject,
+                  icon: 'git-commit',
+                  onSelect: () => useGit.getState().replaceMessage(subject),
+                })),
+              )
+            }
           >
             <Icon name="history" size={12} />
           </button>
@@ -723,6 +758,7 @@ function CommitPanel() {
             }
           }}
         />
+        <SubjectHint message={message} />
         {showOptions && (
           <>
             <div className="git-commit-options">
@@ -790,24 +826,30 @@ function CommitPanel() {
           Commit &amp; Push
         </Button>
         {repo.conflicted && <div className="git-commit-warning">Resolve conflicts before committing.</div>}
-        <div className="git-commit-hint">
-          <Icon name={runHooks ? 'info' : 'warning'} size={11} />{' '}
-          {runHooks ? 'Git hooks run on commit.' : 'Git hooks are skipped for this commit.'}
-        </div>
+        {!runHooks && (
+          <div className="git-commit-hint">
+            <Icon name="warning" size={11} /> Git hooks are skipped.
+          </div>
+        )}
       </div>
-      {recentMenu && (
-        <ContextMenu
-          x={recentMenu.x}
-          y={recentMenu.y}
-          entries={recentEntries(recent).map((subject) => ({
-            label: subject,
-            icon: 'git-commit',
-            onSelect: () => useGit.getState().setMessage(subject),
-          }))}
-          onClose={() => setRecentMenu(null)}
-        />
-      )}
+      {menu}
     </aside>
+  );
+}
+
+/** Git tools cut a long first line off, so its length shows once it matters. */
+function SubjectHint({ message }: { message: string }) {
+  const [subject = '', second] = message.split('\n');
+  if (second?.trim()) {
+    return (
+      <div className="git-subject long">Leave the second line empty, so the first one stays the title.</div>
+    );
+  }
+  if (subject.length <= 50) return null;
+  return (
+    <div className={`git-subject ${subject.length > 72 ? 'long' : ''}`}>
+      First line: {subject.length} of 72 characters
+    </div>
   );
 }
 

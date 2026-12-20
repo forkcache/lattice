@@ -4,6 +4,25 @@ Notable changes to Lattice Git, following [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+### Added
+
+- Undo for discards, resets, history edits, stashes and branches.
+- Commit insights.
+- Keyboard navigation.
+- Support for `git.path`.
+
+### Changed
+
+- New icon, calmer diff colors, better support for light, high contrast and Cursor themes.
+- Faster diffs and history.
+- Restore the window and unfinished commits after a restart.
+
+### Fixed
+
+- Prevent data loss when discarding, staging, rebasing and force pushing.
+- Report failed and slow commands correctly.
+- Show the changes of conflicted files.
+
 ## [0.22.3] - 2026-12-19
 
 ### Fixed
