@@ -4,6 +4,8 @@ Notable changes to Lattice Git, following [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-20
+
 ### Added
 
 - Undo for discards, resets, history edits, stashes and branches.
