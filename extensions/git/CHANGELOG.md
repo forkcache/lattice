@@ -4,6 +4,22 @@ Notable changes to Lattice Git, following [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+### Added
+
+- Merge requests and pipelines from GitHub and GitLab: the changes of any merge request, the jobs of a pipeline by stage, and check out.
+- Compare any two branches, swap the sides or show only the changes since they split.
+
+### Changed
+
+- Going back to a tab or to a log or merge request filter shows what was read before, and reads it again only when the repository has changed; merge requests and pipelines are read again after a minute.
+- An action reads the repository once instead of several times, and polling stops while the window is hidden.
+- Changes to ignored files, such as build output, no longer refresh the window.
+
+### Fixed
+
+- Notifications no longer cover the status line; long errors scroll and can be copied.
+- A favorite branch's star no longer sits in a frame.
+
 ## [1.1.0] - 2026-12-21
 
 ### Changed

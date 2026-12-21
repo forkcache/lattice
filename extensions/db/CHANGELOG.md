@@ -4,6 +4,17 @@ Notable changes to Lattice Database, following [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+### Changed
+
+- Server activity stops refreshing while the window is hidden, and foreign key suggestions and the review's SQL are not read again each time.
+- Paging, sorting and filtering a table reuse its columns until you reload it, and a key type filter applies at once.
+
+### Fixed
+
+- Notifications no longer cover the status line; long errors scroll and can be copied.
+- The rows below no longer show through a cell editor taller than its row.
+- Long names in the explorer no longer push their icon out of line.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added
