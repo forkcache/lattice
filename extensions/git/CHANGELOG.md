@@ -4,6 +4,8 @@ Notable changes to Lattice Git, following [Keep a Changelog](https://keepachange
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Added
 
 - Merge requests and pipelines from GitHub and GitLab: the changes of any merge request, the jobs of a pipeline by stage, and check out.

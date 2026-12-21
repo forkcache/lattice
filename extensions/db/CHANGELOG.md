@@ -4,6 +4,8 @@ Notable changes to Lattice Database, following [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Changed
 
 - Server activity stops refreshing while the window is hidden, and foreign key suggestions and the review's SQL are not read again each time.
