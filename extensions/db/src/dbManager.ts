@@ -47,6 +47,8 @@ const DRIVERS: Record<DbKind, (profile: ConnectionProfile, password?: string) =>
   redis: async (profile, password) => new (await import('./redisService')).RedisService(profile, password),
 };
 
+const CANCELLED = 'The connection was changed, closed or cancelled while it was opening.';
+
 /** A database error with the detail and hint the server sent along. */
 function describeError(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
@@ -57,6 +59,10 @@ function describeError(error: unknown): string {
 export class DbManager {
   private readonly services = new Map<string, DbService>();
   private readonly connecting = new Map<string, Promise<DbService>>();
+  /** The service of each attempt still opening, so a cancel can end it at once. */
+  private readonly starting = new Map<string, DbService>();
+  /** The service of each test still running, by profile; a new test or a cancel ends it. */
+  private readonly tests = new Map<string, DbService>();
   private readonly versions = new Map<string, string>();
   private connectTimeoutMs = 10_000;
 
@@ -73,13 +79,22 @@ export class DbManager {
     private historyLimit: number,
   ) {}
 
-  async connect(id: string): Promise<ConnectionState> {
+  /**
+   * `reconnect` closes the live connection first. The attempt is registered before that ends, so a
+   * `disconnect` in the meantime cancels it too.
+   */
+  async connect(id: string, reconnect = false): Promise<ConnectionState> {
+    const closing = reconnect ? this.disconnect(id) : undefined;
     const existing = this.services.get(id);
     if (existing) return this.state(existing);
     // A second click while the first is still connecting must not open a second pool.
     const running = this.connecting.get(id);
     if (running) return this.state(await running);
-    const pending = this.open(id, () => this.connecting.get(id) === pending);
+    const isWanted = () => this.connecting.get(id) === pending;
+    const pending = (async () => {
+      await closing;
+      return this.open(id, isWanted);
+    })();
     this.connecting.set(id, pending);
     try {
       return this.state(await pending);
@@ -88,19 +103,23 @@ export class DbManager {
     }
   }
 
-  /** `isWanted` turns false when the connection is changed or closed in the meantime. */
+  /** `isWanted` turns false when the connection is changed, closed or cancelled in the meantime. */
   private async open(id: string, isWanted: () => boolean): Promise<DbService> {
     const profile = this.store.get(id);
     if (!profile) throw new Error('Connection profile not found.');
     const service = await this.createService(profile, await this.store.password(id));
+    this.starting.set(id, service);
     let version: string;
     try {
+      if (!isWanted()) throw new Error(CANCELLED);
       await service.connect();
       version = await service.version();
-      if (!isWanted()) throw new Error('The connection was changed or closed while it was opening.');
+      if (!isWanted()) throw new Error(CANCELLED);
     } catch (error) {
       await service.dispose();
-      throw error;
+      throw isWanted() ? error : new Error(CANCELLED);
+    } finally {
+      if (this.starting.get(id) === service) this.starting.delete(id);
     }
     this.versions.set(id, version);
     this.services.set(id, service);
@@ -115,6 +134,9 @@ export class DbManager {
 
   async disconnect(id: string): Promise<void> {
     this.connecting.delete(id);
+    // Nothing has run on an attempt still opening, so it ends now instead of at its timeout.
+    this.starting.get(id)?.abort();
+    this.starting.delete(id);
     const service = this.services.get(id);
     if (!service) return;
     this.services.delete(id);
@@ -289,6 +311,8 @@ export class DbManager {
   async testConnection(profile: ConnectionProfile, password?: string): Promise<TestConnectionResult> {
     const started = Date.now();
     const service = await this.createService(profile, password ?? (await this.store.password(profile.id)));
+    this.cancelTest(profile.id);
+    this.tests.set(profile.id, service);
     try {
       await service.connect();
       const serverVersion = await service.version();
@@ -296,8 +320,15 @@ export class DbManager {
     } catch (error) {
       return { ok: false, message: describeError(error), latencyMs: Date.now() - started };
     } finally {
+      if (this.tests.get(profile.id) === service) this.tests.delete(profile.id);
       await service.dispose();
     }
+  }
+
+  /** Nothing runs on a test, so it ends at once. */
+  cancelTest(id: string): void {
+    this.tests.get(id)?.abort();
+    this.tests.delete(id);
   }
 
   async redisScan(params: RedisScanParams): Promise<RedisScanResult> {
@@ -350,6 +381,9 @@ export class DbManager {
   }
 
   async disposeAll(): Promise<void> {
+    for (const service of [...this.starting.values(), ...this.tests.values()]) service.abort();
+    this.starting.clear();
+    this.tests.clear();
     await Promise.all([...this.services.values()].map((service) => service.dispose().catch(() => undefined)));
     this.services.clear();
   }

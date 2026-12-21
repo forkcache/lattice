@@ -12,6 +12,7 @@ import { bridge, errorDetail } from '@lattice/ui/core';
 import { Latest, newId, type DbGet, type Slice } from './core';
 import { toSavedTab } from './session';
 import { emptied, MAX_CLOSED, unsavedWork } from './tabs';
+import type { ConnectionDialogState } from './types';
 
 type Keys =
   | 'connections'
@@ -28,6 +29,7 @@ type Keys =
   | 'selectConnection'
   | 'connect'
   | 'reconnect'
+  | 'cancelConnect'
   | 'disconnect'
   | 'deleteConnection'
   | 'setConnectionScope'
@@ -38,6 +40,7 @@ type Keys =
   | 'closeDialog'
   | 'setDialog'
   | 'testDialog'
+  | 'cancelTest'
   | 'forgetPassword'
   | 'saveDialog';
 
@@ -93,6 +96,12 @@ export const connectionSlice: Slice<Keys> = (set, get) => {
         tab.kind === 'console' && tab.connectionId === id ? { ...tab, transactionOpen: false } : tab,
       ),
     }));
+  };
+
+  /** Ends the test a form has running; it would otherwise hold its connection until its timeout. */
+  const stopTest = (dialog: ConnectionDialogState | null): void => {
+    if (!dialog?.testing) return;
+    void bridge.request(DB_METHODS.cancelTest, { id: dialog.profile.id }).catch(() => undefined);
   };
 
   /** Asks before open transactions are lost. */
@@ -191,6 +200,17 @@ export const connectionSlice: Slice<Keys> = (set, get) => {
       if (!(await mayEnd(id, `Reconnect to “${name}”?`, 'Reconnect'))) return;
       forget(id);
       if (await open(id, true)) get().toast('success', `Reconnected to ${name}.`);
+    },
+
+    async cancelConnect(id) {
+      if (get().states[id]?.connected) return;
+      forget(id);
+      try {
+        // The extension drops the attempt and closes what it has opened so far.
+        await bridge.request(DB_METHODS.disconnect, { id });
+      } catch (error) {
+        get().toast('error', 'Could not cancel connecting.', errorDetail(error));
+      }
     },
 
     async disconnect(id) {
@@ -315,12 +335,14 @@ export const connectionSlice: Slice<Keys> = (set, get) => {
         );
         if (!discard) return;
       }
+      stopTest(get().dialog);
       set({ dialog: null });
     },
 
     setDialog(partial) {
       // Editing the profile invalidates the previous test result.
       const invalidate = partial.profile !== undefined || partial.password !== undefined;
+      if (invalidate) stopTest(get().dialog);
       set(({ dialog }) =>
         dialog
           ? { dialog: { ...dialog, ...partial, ...(invalidate && { test: undefined, testing: false }) } }
@@ -342,8 +364,15 @@ export const connectionSlice: Slice<Keys> = (set, get) => {
       } catch (error) {
         test = { ok: false, message: errorDetail(error) || 'Connection failed' };
       }
-      // A field edited while the test ran makes its result stale.
+      // A field edited or a cancel while the test ran makes its result stale.
       if (get().dialog === pending) get().setDialog({ testing: false, test });
+    },
+
+    cancelTest() {
+      const { dialog } = get();
+      if (!dialog?.testing) return;
+      stopTest(dialog);
+      get().setDialog({ testing: false });
     },
 
     async forgetPassword(id) {
@@ -378,6 +407,7 @@ export const connectionSlice: Slice<Keys> = (set, get) => {
         });
         get().setConnections(result.connections);
         if (!result.connected) forget(id);
+        stopTest(get().dialog);
         set({ dialog: null });
       } catch (error) {
         get().toast('error', 'Could not save the connection.', errorDetail(error));

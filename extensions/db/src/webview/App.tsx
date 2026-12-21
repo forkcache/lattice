@@ -6,6 +6,7 @@ import {
   EmptyState,
   errorDetail,
   Icon,
+  IconButton,
   Tabs,
   ToastStack,
   applyUiConfig,
@@ -167,6 +168,13 @@ export function App() {
             {loadingId && (
               <span className="db-loading">
                 <span className="lat-spinner small" /> Connecting…
+                <IconButton
+                  icon="stop"
+                  className="danger"
+                  label="Stop connecting"
+                  size={11}
+                  onClick={() => void useDb.getState().cancelConnect(loadingId)}
+                />
               </span>
             )}
             <span className="db-toolbar-meta">
