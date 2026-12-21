@@ -195,10 +195,12 @@ export class DbPanel {
         const input = p as unknown as { profile: ConnectionProfile; password?: string | null };
         return this.manager.testConnection(input.profile, input.password ?? undefined);
       }
+      case DB_METHODS.cancelTest:
+        this.manager.cancelTest(String(p.id));
+        return null;
       case DB_METHODS.connect: {
         const { id, reconnect } = p as unknown as ConnectParams;
-        if (reconnect) await this.manager.disconnect(id);
-        const state = await this.manager.connect(id);
+        const state = await this.manager.connect(id, reconnect);
         const profile = this.store.get(state.id);
         const family = profile && DB_KINDS[profile.kind].family;
         return {

@@ -519,15 +519,25 @@ export function ConnectionDialog() {
         )}
 
         <div className="db-modal-footer">
-          <Button
-            variant="secondary"
-            icon={testing ? undefined : 'zap'}
-            onClick={() => submit(() => store().testDialog())}
-            disabled={testing}
-          >
-            {testing && <span className="lat-spinner small" />}
-            {testing ? 'Testing…' : 'Test'}
-          </Button>
+          {testing ? (
+            <>
+              <Button variant="secondary" disabled>
+                <span className="lat-spinner small" />
+                Testing…
+              </Button>
+              <IconButton
+                icon="stop"
+                className="danger"
+                label="Stop the test"
+                size={12}
+                onClick={() => store().cancelTest()}
+              />
+            </>
+          ) : (
+            <Button variant="secondary" icon="zap" onClick={() => submit(() => store().testDialog())}>
+              Test
+            </Button>
+          )}
           <span className="grow" />
           <Button onClick={close}>Cancel</Button>
           <Button onClick={() => submit(() => store().saveDialog(false))} disabled={saving}>
