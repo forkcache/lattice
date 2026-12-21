@@ -4,6 +4,12 @@ Notable changes to Lattice Database, following [Keep a Changelog](https://keepac
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
+### Added
+
+- Cancel connecting, search the import list and mark saved connections.
+
 ## [1.0.0] - 2026-12-20
 
 ### Added
