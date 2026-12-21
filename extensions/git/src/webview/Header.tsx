@@ -3,16 +3,29 @@ import {
   formatAutoFetchInterval,
   type GitAutoFetchMode,
   type GitAutoFetchTags,
+  type GitRepoState,
 } from '@lattice/protocol';
 import { Button, Icon, IconButton, type MenuEntry } from '@lattice/ui/core';
 import { useMenu } from './rowList';
 import { useGit } from './store';
-import { autoFetchSummary, displayTime } from './format';
+import { autoFetchSummary, displayTime, hostingNouns } from './format';
 
 const INTERVAL_PRESETS = [60, 180, 300, 600, 900, 1800];
 
 function truncate(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+/** The branch that others are compared with: `main` and the like, or the upstream of one of them. */
+function mainlineOf(repo: GitRepoState): string {
+  const names = new Set(repo.refs.map((ref) => ref.name));
+  const candidates = ['main', 'master', 'develop', 'trunk'].flatMap((name) => [name, `origin/${name}`]);
+  return (
+    candidates.find((name) => names.has(name) && name !== repo.branch) ??
+    repo.upstream ??
+    repo.branch ??
+    'HEAD'
+  );
 }
 
 export function Header() {
@@ -21,6 +34,8 @@ export function Header() {
   const autoFetchStatus = useGit((state) => state.autoFetchStatus);
   const busy = useGit((state) => state.busy);
   const stashEntries = useGit((state) => state.stashEntries);
+  const hosting = useGit((state) => state.hostingProject);
+  const nouns = hostingNouns(hosting?.kind);
   const { menu, openMenu } = useMenu();
 
   const autoFetch = config.autoFetch;
@@ -52,6 +67,11 @@ export function Header() {
       icon: 'edit',
       disabled: !repo.branch,
       onSelect: () => repo.branch && void useGit.getState().renameBranch(repo.branch),
+    },
+    {
+      label: 'Compare Branches',
+      icon: 'columns',
+      onSelect: () => useGit.getState().openCompare({ base: mainlineOf(repo), head: repo.branch ?? 'HEAD' }),
     },
     { separator: true },
     {
@@ -257,7 +277,7 @@ export function Header() {
             {
               label: 'Refresh',
               icon: 'refresh',
-              onSelect: () => void useGit.getState().refreshAll(),
+              onSelect: () => void useGit.getState().refreshAll(true),
             },
           ])
         }
@@ -329,6 +349,29 @@ export function Header() {
         Stash
         {stashEntries.length > 0 && <span className="count">{stashEntries.length}</span>}
       </Button>
+      {hosting && (
+        <>
+          <div className="divider" />
+          <Button
+            icon="git-pull-request"
+            className="git-header-hosting"
+            title={`${nouns.reviews} on ${hosting.host}/${hosting.path}`}
+            aria-label={nouns.reviews}
+            onClick={() => useGit.getState().openHosting('reviews')}
+          >
+            <span className="label">{nouns.reviews}</span>
+          </Button>
+          <Button
+            icon="pipeline"
+            className="git-header-hosting"
+            title={`${nouns.pipelines} on ${hosting.host}/${hosting.path}`}
+            aria-label={nouns.pipelines}
+            onClick={() => useGit.getState().openHosting('pipelines')}
+          >
+            <span className="label">{nouns.pipelines}</span>
+          </Button>
+        </>
+      )}
 
       <div className="grow" />
       {repo.operation && !busy && (
@@ -376,7 +419,7 @@ export function Header() {
           )}
         </span>
       )}
-      <IconButton icon="refresh" label="Refresh" onClick={() => void useGit.getState().refreshAll()} />
+      <IconButton icon="refresh" label="Refresh" onClick={() => void useGit.getState().refreshAll(true)} />
 
       {menu}
     </div>

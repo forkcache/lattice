@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { Activity, useEffect, type ReactNode } from 'react';
 import type {
   EditorTheme,
   GitAutoFetchStatus,
@@ -35,6 +35,7 @@ import { ReflogView } from './ReflogView';
 import { CompareView } from './CompareView';
 import { RebaseDialog } from './RebaseDialog';
 import { ConsoleView } from './ConsoleView';
+import { HostingView } from './HostingView';
 import './git.css';
 
 /** Icon shown on the tab strip for each tab kind. */
@@ -48,6 +49,8 @@ const TAB_ICONS: Record<GitTab['kind'], IconName> = {
   insights: 'chart',
   compare: 'columns',
   console: 'terminal',
+  reviews: 'git-pull-request',
+  pipelines: 'pipeline',
 };
 
 export function App() {
@@ -156,7 +159,11 @@ export function App() {
             </button>
           }
         />
-        <ToastStack toasts={toasts} onDismiss={useGit.getState().dismissToast} />
+        <ToastStack
+          toasts={toasts}
+          onDismiss={useGit.getState().dismissToast}
+          onCopy={useGit.getState().copy}
+        />
       </div>
     );
   }
@@ -209,15 +216,38 @@ export function App() {
           {activeTab.kind === 'history' && <HistoryView />}
           {activeTab.kind === 'reflog' && <ReflogView />}
           {activeTab.kind === 'insights' && <InsightsView />}
-          {activeTab.kind === 'compare' && <CompareView tab={activeTab} />}
           {activeTab.kind === 'console' && <ConsoleView />}
+          {tabs.map((tab) => {
+            const view = keptView(tab);
+            return (
+              view && (
+                <Activity key={tab.id} mode={tab.id === activeTab.id ? 'visible' : 'hidden'}>
+                  {view}
+                </Activity>
+              )
+            );
+          })}
         </div>
         <StatusLine />
       </div>
       {rebasePlan && <RebaseDialog plan={rebasePlan} />}
-      <ToastStack toasts={toasts} onDismiss={useGit.getState().dismissToast} />
+      <ToastStack
+        toasts={toasts}
+        onDismiss={useGit.getState().dismissToast}
+        onCopy={useGit.getState().copy}
+      />
     </div>
   );
+}
+
+/**
+ * Views that keep what they read in their own state stay mounted while their tab
+ * is open: hidden, they hold on to it, and going back shows it without reading it again.
+ */
+function keptView(tab: GitTab): ReactNode {
+  if (tab.kind === 'compare') return <CompareView tab={tab} />;
+  if (tab.kind === 'reviews' || tab.kind === 'pipelines') return <HostingView section={tab.kind} />;
+  return null;
 }
 
 function StatusLine() {

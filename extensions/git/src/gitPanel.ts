@@ -14,6 +14,10 @@ import type {
   GitDropParams,
   GitFileDiffParams,
   GitFixupParams,
+  GitHostingConfig,
+  GitHostingParams,
+  GitHostingProject,
+  GitHostingResult,
   GitHunkSelection,
   GitInitPayload,
   GitInteractiveRebaseParams,
@@ -30,6 +34,8 @@ import type {
   GitRebaseParams,
   GitRepoState,
   GitResetParams,
+  GitReviewFetchResult,
+  GitReviewParams,
   GitSaveDraftParams,
   GitSaveFileParams,
   GitSquashParams,
@@ -45,9 +51,12 @@ import {
   DEFAULT_AUTO_FETCH_CONFIG,
   GIT_METHODS,
   normalizeAutoFetchConfig,
+  normalizeHostingConfig,
   normalizeUiConfig,
+  PANEL_VISIBLE_EVENT,
 } from '@lattice/protocol';
 import { assertSha, GitError, GitService } from './gitService';
+import { Hosting, hostingProjects } from './hosting';
 import { UndoLog } from './undo';
 import { readEditorTheme } from './theme';
 import { getWebviewHtml } from './webviewAssets';
@@ -68,11 +77,14 @@ export class GitPanel {
   private pending = 0;
   private readonly undo = new UndoLog((reason) => this.confirmLoss(reason));
   private lastPatch: { text: string; bytes: Buffer } | undefined;
+  private readonly hosting: Hosting;
+  /** The state last sent to the window; the hosting lists read their remotes from it. */
+  private known: GitRepoState | undefined;
 
   static show(
     context: vscode.ExtensionContext,
     service: GitService,
-    onRefresh: () => void,
+    onRefresh: (state?: GitRepoState) => void,
     initialView?: ViewPayload,
     hooks: GitPanelHooks = {},
   ): GitPanel {
@@ -99,7 +111,7 @@ export class GitPanel {
     panel: vscode.WebviewPanel,
     context: vscode.ExtensionContext,
     service: GitService,
-    onRefresh: () => void,
+    onRefresh: (state?: GitRepoState) => void,
     initialView?: ViewPayload,
     hooks: GitPanelHooks = {},
   ): GitPanel {
@@ -116,10 +128,11 @@ export class GitPanel {
     private readonly panel: vscode.WebviewPanel,
     private readonly context: vscode.ExtensionContext,
     private service: GitService,
-    private readonly onRefresh: () => void,
+    private readonly onRefresh: (state?: GitRepoState) => void,
     private initialView?: ViewPayload,
     private readonly hooks: GitPanelHooks = {},
   ) {
+    this.hosting = new Hosting(context.secrets);
     this.panel.webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'dist', 'webview')],
@@ -141,6 +154,9 @@ export class GitPanel {
       this.revisionProvider.dispose();
       if (GitPanel.current === this) GitPanel.current = undefined;
     });
+    this.panel.onDidChangeViewState(({ webviewPanel }) =>
+      this.postEvent(PANEL_VISIBLE_EVENT, webviewPanel.visible),
+    );
     this.panel.webview.onDidReceiveMessage((message: ToHost) => void this.onMessage(message));
   }
 
@@ -152,6 +168,7 @@ export class GitPanel {
   setService(service: GitService): void {
     if (this.service.root === service.root) return;
     this.service = service;
+    this.known = undefined;
     void this.sendInit();
   }
 
@@ -170,13 +187,16 @@ export class GitPanel {
     void this.panel.webview.postMessage({ kind: 'event', event, payload } satisfies ToWebview);
   }
 
-  async sendState(state?: GitRepoState): Promise<void> {
-    if (this.disposed) return;
+  async sendState(state?: GitRepoState): Promise<GitRepoState | undefined> {
+    if (this.disposed) return undefined;
     try {
       const value = state ?? (await this.service.getState());
+      this.known = value;
       this.postEvent('git/state', value);
+      return value;
     } catch (error) {
       this.postError(error);
+      return undefined;
     }
   }
 
@@ -202,9 +222,9 @@ export class GitPanel {
         this.hooks.onRemoteActivity?.();
       }
       this.post({ kind: 'response', id: message.id, result });
-      if (isMutation(message.method)) {
-        await this.sendState();
-        this.onRefresh();
+      if (isMutation(message.method, message.params)) {
+        // The status bar takes the same state instead of reading it again.
+        this.onRefresh(await this.sendState());
       }
     } catch (error) {
       this.post({
@@ -222,8 +242,10 @@ export class GitPanel {
 
   private async initPayload(): Promise<GitInitPayload> {
     const { root } = this.service;
+    const state = await safe(() => this.service.getState());
+    this.known = state ?? undefined;
     return {
-      state: await safe(() => this.service.getState()),
+      state,
       draft: this.context.workspaceState.get<GitCommitDraft>(draftKey(root)),
       config: readConfig(this.scope()),
       version: this.context.extension.packageJSON.version,
@@ -269,7 +291,8 @@ export class GitPanel {
         return this.initPayload();
       }
       case GIT_METHODS.state:
-        return this.service.getState();
+        this.known = await this.service.getState();
+        return this.known;
       case GIT_METHODS.log:
         return this.service.getLog(p as unknown as GitLogParams);
       case GIT_METHODS.reflog:
@@ -686,6 +709,33 @@ export class GitPanel {
         await updateSetting(String(p.key ?? ''), p.value, this.scope());
         this.postConfig();
         return { ok: true };
+      case GIT_METHODS.openUrl: {
+        const url = String(p.url ?? '');
+        if (!/^https?:\/\//i.test(url)) throw new Error('Only web links can be opened.');
+        return vscode.env.openExternal(vscode.Uri.parse(url, true));
+      }
+      case GIT_METHODS.hosting:
+        return this.hostingList(p as unknown as GitHostingParams);
+      case GIT_METHODS.hostingProject:
+        return (await this.hostingTarget()).project;
+      case GIT_METHODS.hostingSignIn: {
+        const project = await this.hostingProject(String(p.remote ?? ''));
+        return project ? this.hosting.signIn(project) : false;
+      }
+      case GIT_METHODS.hostingSignOut: {
+        const project = await this.hostingProject(String(p.remote ?? ''));
+        if (project) await this.hosting.signOut(project);
+        return { ok: true };
+      }
+      case GIT_METHODS.reviewCheckout:
+        return this.reviewCheckout(p as unknown as GitReviewParams);
+      case GIT_METHODS.reviewFetch:
+        return this.reviewFetch(p as unknown as GitReviewParams);
+      case GIT_METHODS.pipelineJobs: {
+        const project = await this.hostingProject(String(p.remote ?? ''));
+        if (!project) throw new Error(`${String(p.remote)} is not a GitHub or GitLab remote.`);
+        return this.hosting.jobs(project, Number(p.id));
+      }
       case GIT_METHODS.openSettings:
         await vscode.commands.executeCommand(
           'workbench.action.openSettings',
@@ -695,6 +745,112 @@ export class GitPanel {
       default:
         throw new Error(`Unknown method: ${method}`);
     }
+  }
+
+  /**
+   * The remotes on GitHub or GitLab, and the one to read: the asked one, else the current
+   * branch's, `origin` or the first. Reads no server, so the toolbar can ask on every change.
+   */
+  private async hostingTarget(
+    remote?: string,
+  ): Promise<{ projects: GitHostingProject[]; project: GitHostingProject | null }> {
+    const state = await this.knownState();
+    const projects = await hostingProjects(state.remotes, readHostingServers(this.scope()));
+    const project =
+      projects.find((item) => item.remote === remote) ??
+      projects.find((item) => state.upstream?.startsWith(`${item.remote}/`)) ??
+      projects.find((item) => item.remote === 'origin') ??
+      projects[0] ??
+      null;
+    return { projects, project };
+  }
+
+  /** Merge requests or pipelines of one remote. */
+  private async hostingList(params: GitHostingParams): Promise<GitHostingResult> {
+    const { projects, project } = await this.hostingTarget(params.remote);
+    const { limit } = readConfig(this.scope()).hosting;
+    const result = await this.hosting.list(projects, project, params.list, {
+      limit,
+      state: params.state,
+      branch: params.branch ? assertBranch(params.branch) : undefined,
+    });
+    // GitLab names few pipelines; the commit's subject says what each one built.
+    const untitled = result.pipelines?.filter((pipeline) => !pipeline.title) ?? [];
+    if (untitled.length > 0) {
+      const subjects = await this.service.subjects(untitled.map((pipeline) => pipeline.sha));
+      for (const pipeline of untitled) pipeline.title = subjects.get(pipeline.sha) ?? '';
+    }
+    return result;
+  }
+
+  /** The window's state when it has one: remotes and upstream move with a state event. */
+  private async knownState(): Promise<GitRepoState> {
+    return this.known ?? (await this.service.getState());
+  }
+
+  private async hostingProject(remote: string): Promise<GitHostingProject | undefined> {
+    const state = await this.knownState();
+    const projects = await hostingProjects(state.remotes, readHostingServers(this.scope()));
+    return projects.find((project) => project.remote === remote);
+  }
+
+  /**
+   * A merge request from the same repository checks out its branch, tracking the remote one.
+   * One from a fork has no such branch, so its head goes to a new `mr-<n>` or `pr-<n>` branch.
+   */
+  private async reviewCheckout(params: GitReviewParams): Promise<GitActionResult> {
+    const project = await this.hostingProject(params.remote);
+    if (!project) return { ok: false, message: `${params.remote} is not a GitHub or GitLab remote.` };
+    if (!params.fork) {
+      const source = assertBranch(params.sourceBranch);
+      const fetched = await this.service.fetchRefs(params.remote, [trackingRefspec(params.remote, source)]);
+      if (!fetched.ok) return fetched;
+      return this.service.checkout({ ref: `${params.remote}/${source}` });
+    }
+    const fetched = await this.service.fetchRefs(params.remote, [reviewRef(project, params.number)]);
+    if (!fetched.ok) return fetched;
+    const prefix = project.kind === 'github' ? 'pr' : 'mr';
+    return this.service.checkout({ ref: 'FETCH_HEAD', newBranch: `${prefix}-${Math.trunc(params.number)}` });
+  }
+
+  /**
+   * Brings both sides of a merge request here, to compare them. An open one from this
+   * repository follows its branches as they move; any other is compared by the commits the
+   * server recorded for it, because a fork's branch is not here and a merged one is often gone.
+   */
+  private async reviewFetch(params: GitReviewParams): Promise<GitReviewFetchResult> {
+    const project = await this.hostingProject(params.remote);
+    if (!project) return { ok: false, message: `${params.remote} is not a GitHub or GitLab remote.` };
+    const target = assertBranch(params.targetBranch);
+    if (params.state === 'open' && !params.fork) {
+      const source = assertBranch(params.sourceBranch);
+      const fetched = await this.service.fetchRefs(params.remote, [
+        trackingRefspec(params.remote, target),
+        trackingRefspec(params.remote, source),
+      ]);
+      if (!fetched.ok) return fetched;
+      return { ok: true, base: `${params.remote}/${target}`, head: `${params.remote}/${source}` };
+    }
+    const commits = await this.hosting.reviewCommits(project, params.number);
+    const base = assertSha(commits.base);
+    const head = assertSha(commits.head);
+    const targetFetched = await this.service.fetchRefs(params.remote, [
+      trackingRefspec(params.remote, target),
+    ]);
+    if (!targetFetched.ok) return targetFetched;
+    // The server keeps a merge request's head under its own ref; the commit by name is the fallback.
+    let fetched = await this.service.fetchRefs(params.remote, [reviewRef(project, params.number)]);
+    if (!fetched.ok) fetched = await this.service.fetchRefs(params.remote, [head]);
+    if (!fetched.ok) return fetched;
+    for (const sha of [base, head]) {
+      if (!(await this.service.resolveRevision(sha))) {
+        return {
+          ok: false,
+          message: `Commit ${sha.slice(0, 7)} of the merge request is not on ${params.remote}.`,
+        };
+      }
+    }
+    return { ok: true, base, head };
   }
 
   private async confirmLoss(reason: string): Promise<boolean> {
@@ -766,9 +922,34 @@ const NON_MUTATION_METHODS = new Set<string>([
   GIT_METHODS.confirm,
   GIT_METHODS.updateConfig,
   GIT_METHODS.openSettings,
+  GIT_METHODS.openUrl,
+  GIT_METHODS.hosting,
+  GIT_METHODS.hostingProject,
+  GIT_METHODS.hostingSignIn,
+  GIT_METHODS.hostingSignOut,
+  GIT_METHODS.pipelineJobs,
 ]);
 
-function isMutation(method: string): boolean {
+/** A branch name from a server, checked before it goes into a refspec. */
+function assertBranch(name: string): string {
+  if (!name || name.startsWith('-') || /[\s:~^?*[\\\0]|\.\.|@\{|\/\/|^\/|\/$|\.lock$/.test(name)) {
+    throw new Error(`"${name}" is not a branch name Lattice can fetch.`);
+  }
+  return name;
+}
+
+function trackingRefspec(remote: string, branch: string): string {
+  return `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`;
+}
+
+/** The ref under which the server keeps a merge request's head, for forks too. */
+function reviewRef(project: GitHostingProject, number: number): string {
+  const id = Math.trunc(number);
+  return project.kind === 'github' ? `refs/pull/${id}/head` : `refs/merge-requests/${id}/head`;
+}
+
+function isMutation(method: string, params: unknown): boolean {
+  if (method === GIT_METHODS.stash) return (params as GitStashParams | undefined)?.action !== 'list';
   return !NON_MUTATION_METHODS.has(method);
 }
 
@@ -804,8 +985,22 @@ export function readConfig(scope?: vscode.Uri): GitConfig {
     confirmDestructive: config.get<boolean>('confirmDestructive', true),
     runHooks: config.get<boolean>('runHooks', true),
     autoFetch: readAutoFetchConfigFrom(config),
+    hosting: normalizeHostingConfig({
+      refreshInterval: config.get<number>('hosting.refreshInterval'),
+      limit: config.get<number>('hosting.limit'),
+      reviewFilter: config.get<GitHostingConfig['reviewFilter']>('hosting.reviewFilter'),
+      reviewState: config.get<GitHostingConfig['reviewState']>('hosting.reviewState'),
+      pipelineBranch: config.get<GitHostingConfig['pipelineBranch']>('hosting.pipelineBranch'),
+    }),
     ui: readUiConfig(config),
   };
+}
+
+/** Self-hosted servers and their kind, by host name. */
+function readHostingServers(scope?: vscode.Uri): Record<string, unknown> {
+  const value = vscode.workspace.getConfiguration('lattice.git', scope).get<unknown>('hosting.servers');
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(Object.entries(value).map(([host, kind]) => [host.toLowerCase(), kind]));
 }
 
 export function readAutoFetchConfig(scope?: vscode.Uri): GitAutoFetchConfig {

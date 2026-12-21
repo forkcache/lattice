@@ -39,12 +39,14 @@ export function isLocked(tab: Pick<TableTab, 'loading' | 'saving'>): boolean {
 
 export const tableSlice: Slice<Keys> = (set, get) => {
   const loads = new Latest();
+  /** Values offered for a foreign key; reloading a table or saving changes reads them again. */
+  const lookups = new Map<string, Promise<string[]>>();
 
   /**
    * Reads the rows and resolves to false after a failure. Pending changes are dropped together with
    * the rows they belong to, or not at all.
    */
-  const load = async (id: string, dropChanges = false): Promise<boolean> => {
+  const load = async (id: string, dropChanges = false, fresh = false): Promise<boolean> => {
     const tab = findTab(get, id, 'table');
     if (!tab) return false;
     const isNewest = loads.start(id);
@@ -63,6 +65,7 @@ export const tableSlice: Slice<Keys> = (set, get) => {
         offset: tab.offset,
         filters: tab.filters,
         orderBy: tab.orderBy,
+        fresh: fresh || undefined,
       });
       if (!isLatest()) return true;
       patchTab(set, id, 'table', (current) => {
@@ -119,9 +122,10 @@ export const tableSlice: Slice<Keys> = (set, get) => {
     async reloadTable(id) {
       const tab = findTab(get, id, 'table');
       if (!tab || tab.saving) return;
+      lookups.clear();
       // A restored tab brings its changes along and has no rows yet, so nothing is dropped.
-      if (tab.data) return get().changeTable(id, {});
-      await load(id);
+      if (tab.data && !(await mayDiscard(id))) return;
+      await load(id, Boolean(tab.data), true);
     },
 
     async changeTable(id, change) {
@@ -218,6 +222,7 @@ export const tableSlice: Slice<Keys> = (set, get) => {
       const tab = findTab(get, id, 'table');
       const request = tab && editRequest(tab);
       if (!tab || !request || tab.saving) return;
+      lookups.clear();
       if (request.edits.length === 0) {
         get().toast('warning', 'There are no changes to submit.');
         return;
@@ -254,9 +259,19 @@ export const tableSlice: Slice<Keys> = (set, get) => {
     async lookupValues(id, ref) {
       const tab = findTab(get, id, 'table');
       if (!tab) return [];
-      return bridge
-        .request<string[]>(DB_METHODS.lookupValues, { connectionId: tab.connectionId, ...ref, limit: 200 })
-        .catch(() => []);
+      const key = JSON.stringify([tab.connectionId, ref.schema, ref.table, ref.column]);
+      let values = lookups.get(key);
+      if (!values) {
+        values = bridge.request<string[]>(DB_METHODS.lookupValues, {
+          connectionId: tab.connectionId,
+          ...ref,
+          limit: 200,
+        });
+        lookups.set(key, values);
+        // A failed read is not kept, so the next edit asks again.
+        values.catch(() => lookups.delete(key));
+      }
+      return values.catch(() => []);
     },
   };
 };
